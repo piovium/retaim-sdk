@@ -70,17 +70,22 @@ def test_search_eval_det_critic_mode_and_actor_only_rejection(tmp_path: Path) ->
 
 
 def test_search_eval_rejects_overlapping_wave_ptrs_and_bad_state_machine() -> None:
+    layout = _native.PyPokeBatchEnv(1, 7, 100, 1.0).layout()
+    obs_dim = int(layout["obs_f32_dim"])
+    num_tokens = int(layout["num_tokens"])
+    action_dim = int(layout["action_dim"])
+
     env = _native.PyPokeSmSearchEvalEnv(2, "random", 2, 2, 1.5, 2.0, False, 1, 1000, 42, 80)
     env.begin_turn()
     max_rows = env.max_wave_rows()
-    big = torch.zeros((max_rows * 2000,), dtype=torch.float32)
+    big = torch.zeros((max_rows * obs_dim,), dtype=torch.float32)
     with pytest.raises(ValueError, match="overlapping"):
         env.prepare_eval_wave_ptrs(big.data_ptr(), big.data_ptr(), big.data_ptr(), 0)
 
     # Valid prepare without apply must fail closed on second prepare AND finish_turn.
-    obs = torch.zeros((max_rows, 2000), dtype=torch.float32)
-    tok = torch.zeros((max_rows, 64), dtype=torch.int32)
-    mask = torch.zeros((max_rows, 15), dtype=torch.float32)
+    obs = torch.zeros((max_rows, obs_dim), dtype=torch.float32)
+    tok = torch.zeros((max_rows, num_tokens), dtype=torch.int32)
+    mask = torch.zeros((max_rows, action_dim), dtype=torch.float32)
     n_rows = env.prepare_eval_wave_ptrs(obs.data_ptr(), tok.data_ptr(), mask.data_ptr(), 0)
     assert n_rows > 0
     with pytest.raises(ValueError, match="apply_eval_wave_ptrs"):

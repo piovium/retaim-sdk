@@ -220,7 +220,9 @@ def _partition_params(
             slice1.append(p)
         else:
             lname = name.lower()
-            if p.ndim >= 2 and "emb" not in lname and "norm" not in lname and "bias" not in lname:
+            if "post_norm" in lname or (
+                p.ndim >= 2 and "emb" not in lname and "norm" not in lname and "bias" not in lname
+            ):
                 adamw_decay.append(p)
             else:
                 adamw_nodecay.append(p)

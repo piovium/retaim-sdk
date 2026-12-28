@@ -759,4 +759,31 @@ impl MatchSpawner<PokeKernel> for PokeSpawner {
         let t1 = game.data.sample_team(&mut r);
         PokeState::from_teams(t0, t1, game.max_turns)
     }
+
+    fn potential(&self, _game: &PokeKernel, state: &PokeState, perspective_player: u8) -> f32 {
+        let s0_hp: f32 = state
+            .inner
+            .side_one
+            .pokemon
+            .pkmn
+            .iter()
+            .map(|p| (p.hp.max(0) as f32) / (p.maxhp.max(1) as f32))
+            .sum::<f32>()
+            / 6.0;
+        let s1_hp: f32 = state
+            .inner
+            .side_two
+            .pokemon
+            .pkmn
+            .iter()
+            .map(|p| (p.hp.max(0) as f32) / (p.maxhp.max(1) as f32))
+            .sum::<f32>()
+            / 6.0;
+        let diff = if perspective_player == 0 {
+            s0_hp - s1_hp
+        } else {
+            s1_hp - s0_hp
+        };
+        diff.clamp(-1.0, 1.0)
+    }
 }

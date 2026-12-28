@@ -78,6 +78,7 @@ struct EnvSlot<S> {
     rng: u64,
     episode_idx: usize,
     prev_pot: [f32; 2],
+    shaping_scale: f32,
 }
 
 #[inline]
@@ -149,6 +150,7 @@ pub struct BatchEnv<G: GameKernel, S: MatchSpawner<G>, E: ObserverEncoder<G>> {
     base_seed: u64,
     max_auto_steps: usize,
     shaping_gamma: f32,
+    shaping_scale: f32,
 }
 
 impl<G: GameKernel, S: MatchSpawner<G>, E: ObserverEncoder<G>> BatchEnv<G, S, E> {
@@ -171,6 +173,7 @@ impl<G: GameKernel, S: MatchSpawner<G>, E: ObserverEncoder<G>> BatchEnv<G, S, E>
                 rng: r,
                 episode_idx: 0,
                 prev_pot: [p0, p1],
+                shaping_scale: 0.0,
             });
         }
         Self {
@@ -181,12 +184,27 @@ impl<G: GameKernel, S: MatchSpawner<G>, E: ObserverEncoder<G>> BatchEnv<G, S, E>
             base_seed,
             max_auto_steps: 32,
             shaping_gamma: 1.0,
+            shaping_scale: 0.0,
         }
     }
 
     pub fn with_shaping_gamma(mut self, gamma: f32) -> Self {
         self.shaping_gamma = gamma;
         self
+    }
+
+    pub fn with_shaping_scale(mut self, scale: f32) -> Self {
+        assert!(scale.is_finite(), "shaping_scale must be finite");
+        self.shaping_scale = scale;
+        for slot in &mut self.slots {
+            slot.shaping_scale = scale;
+        }
+        self
+    }
+
+    pub fn set_shaping_scale(&mut self, scale: f32) {
+        assert!(scale.is_finite(), "shaping_scale must be finite");
+        self.shaping_scale = scale;
     }
 
     pub fn num_envs(&self) -> usize {
@@ -321,6 +339,7 @@ impl<G: GameKernel, S: MatchSpawner<G>, E: ObserverEncoder<G>> BatchEnv<G, S, E>
         base_seed: u64,
         max_auto: usize,
         gamma: f32,
+        next_shaping_scale: f32,
         obs_dim: usize,
         tok_dim: usize,
         priv_dim: usize,
@@ -358,7 +377,7 @@ impl<G: GameKernel, S: MatchSpawner<G>, E: ObserverEncoder<G>> BatchEnv<G, S, E>
                 if seat < n_players {
                     let tv = game.terminal_value(&slot.state, seat as u8);
                     term_s[seat] = tv;
-                    rew_s[seat] = tv - slot.prev_pot[seat];
+                    rew_s[seat] = tv - slot.shaping_scale * slot.prev_pot[seat];
                 } else {
                     term_s[seat] = 0.0;
                     rew_s[seat] = 0.0;
@@ -375,6 +394,7 @@ impl<G: GameKernel, S: MatchSpawner<G>, E: ObserverEncoder<G>> BatchEnv<G, S, E>
                 max_auto,
                 &mut mask_s[..act_dim],
             );
+            slot.shaping_scale = next_shaping_scale;
             slot.prev_pot[0] = spawner.potential(game, &slot.state, 0);
             slot.prev_pot[1] = if n_players > 1 {
                 spawner.potential(game, &slot.state, 1)
@@ -389,7 +409,7 @@ impl<G: GameKernel, S: MatchSpawner<G>, E: ObserverEncoder<G>> BatchEnv<G, S, E>
                 term_s[seat] = 0.0;
                 if seat < n_players {
                     let np = spawner.potential(game, &slot.state, seat as u8);
-                    rew_s[seat] = gamma * np - slot.prev_pot[seat];
+                    rew_s[seat] = slot.shaping_scale * (gamma * np - slot.prev_pot[seat]);
                     slot.prev_pot[seat] = np;
                 } else {
                     rew_s[seat] = 0.0;
@@ -432,6 +452,7 @@ impl<G: GameKernel, S: MatchSpawner<G>, E: ObserverEncoder<G>> BatchEnv<G, S, E>
             let base_seed = self.base_seed;
             let max_auto = self.max_auto_steps;
             let gamma = self.shaping_gamma;
+            let shaping_scale = self.shaping_scale;
 
             self.slots
                 .par_iter_mut()
@@ -474,9 +495,30 @@ impl<G: GameKernel, S: MatchSpawner<G>, E: ObserverEncoder<G>> BatchEnv<G, S, E>
                         ),
                     )| {
                         Self::step_one_slot(
-                            i, slot, act_pair, game, spawner, encoder, base_seed, max_auto, gamma,
-                            obs_dim, tok_dim, priv_dim, act_dim, obs_s, tok_s, mask_s, priv_s,
-                            acted_s, active_s, rew_s, done_s, trunc_s, term_s,
+                            i,
+                            slot,
+                            act_pair,
+                            game,
+                            spawner,
+                            encoder,
+                            base_seed,
+                            max_auto,
+                            gamma,
+                            shaping_scale,
+                            obs_dim,
+                            tok_dim,
+                            priv_dim,
+                            act_dim,
+                            obs_s,
+                            tok_s,
+                            mask_s,
+                            priv_s,
+                            acted_s,
+                            active_s,
+                            rew_s,
+                            done_s,
+                            trunc_s,
+                            term_s,
                         );
                     },
                 );
@@ -508,6 +550,7 @@ impl<G: GameKernel, S: MatchSpawner<G>, E: ObserverEncoder<G>> BatchEnv<G, S, E>
                     self.base_seed,
                     self.max_auto_steps,
                     self.shaping_gamma,
+                    self.shaping_scale,
                     obs_dim,
                     tok_dim,
                     priv_dim,
@@ -707,5 +750,80 @@ mod tests {
         // Reset seed uniqueness: (slot=0, ep=1) != (slot=1, ep=0)
         assert_ne!(slot_seed(42, 0, 1), slot_seed(42, 1, 0));
         assert_ne!(slot_seed(42, 0, 2), slot_seed(42, 2, 0));
+    }
+
+    #[test]
+    fn shaping_scale_zero_and_telescoping() {
+        struct PotSpawner;
+        impl MatchSpawner<ToyKernel> for PotSpawner {
+            fn spawn(&self, _g: &ToyKernel, _seed: u64, _slot: usize, _ep: usize) -> ToyState {
+                ToyState {
+                    step: 0,
+                    done: false,
+                }
+            }
+            fn potential(&self, _g: &ToyKernel, s: &ToyState, _p: u8) -> f32 {
+                (s.step as f32) * 0.5
+            }
+        }
+        let mk_enc = || ToyEncoder {
+            layout: ObsLayout {
+                global_dim: 0,
+                core_tokens: 0,
+                ctx_tokens: 0,
+                token_feat_dim: 0,
+                vocab_size: 0,
+                priv_dim: 0,
+                action_dim: 3,
+                belief_dim: 0,
+            },
+        };
+        let mut env0 = BatchEnv::new(
+            ToyKernel {
+                mode: TurnMode::SinglePlayer,
+                players: 1,
+                truncate_at: 2,
+            },
+            PotSpawner,
+            mk_enc(),
+            1,
+            1,
+        )
+        .with_shaping_gamma(1.0);
+        let mut buf0 = StepBuffers::allocate(1, &env0.encoder);
+        env0.step_into(&[0; 2], &mut buf0);
+        assert_eq!(buf0.rewards[0], 0.0);
+        env0.step_into(&[0; 2], &mut buf0);
+        assert_eq!(buf0.rewards[0], 1.0);
+
+        let mut env1 = BatchEnv::new(
+            ToyKernel {
+                mode: TurnMode::SinglePlayer,
+                players: 1,
+                truncate_at: 2,
+            },
+            PotSpawner,
+            mk_enc(),
+            1,
+            1,
+        )
+        .with_shaping_gamma(1.0)
+        .with_shaping_scale(0.3);
+        let mut buf1 = StepBuffers::allocate(1, &env1.encoder);
+        env1.step_into(&[0; 2], &mut buf1);
+        let r0 = buf1.rewards[0];
+        assert!((r0 - 0.15).abs() < 1e-6, "r0={r0}");
+        // Mutating scale mid-episode must NOT break telescoping of the in-flight episode.
+        env1.set_shaping_scale(0.0);
+        env1.step_into(&[0; 2], &mut buf1);
+        let r1 = buf1.rewards[0];
+        assert!(
+            ((r0 + r1) - 1.0).abs() < 1e-6,
+            "mid-episode sum={}",
+            r0 + r1
+        );
+        // Next episode spawned after reset uses latched scale 0.0.
+        env1.step_into(&[0; 2], &mut buf1);
+        assert_eq!(buf1.rewards[0], 0.0);
     }
 }

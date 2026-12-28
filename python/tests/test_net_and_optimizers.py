@@ -186,3 +186,40 @@ def test_pfsp_pool_no_duplicate_anchors_and_even_split() -> None:
     if split.n_pfsp > 0:
         pfsp_mask = split.learner_seat_mask[split.n_sp :]
         assert int(pfsp_mask[:, 0].sum().item()) == int(pfsp_mask[:, 1].sum().item())
+
+
+def test_peri_ln_trunk_rms_bounded_and_post_norm_decay_routing(tmp_path: Path) -> None:
+    torch.manual_seed(42)
+    for peri_ln in (True, False):
+        cfg = PlainCoreCtxConfig(
+            global_dim=16,
+            core_tokens=8,
+            ctx_tokens=6,
+            token_feat_dim=12,
+            vocab_size=64,
+            priv_dim=10,
+            action_dim=7,
+            d_model=64,
+            n_heads=4,
+            n_layers=6,
+            ffn_mult=2,
+            peri_ln=peri_ln,
+        )
+        model = PlainCoreCtxNet(cfg).eval()
+        obs = torch.randn(8, cfg.obs_f32_dim)
+        tok = torch.randint(0, cfg.vocab_size, (8, cfg.num_tokens), dtype=torch.int32)
+        mask = torch.ones(8, cfg.action_dim)
+        out = model(obs, tok, mask, return_trunk_rms=True)
+        if peri_ln:
+            assert float(out["trunk_rms"].item()) < 3.0
+            _soap_grps, adam_grps = build_sliced_soap_param_groups(model, lr=2e-4, adamw_lr=2e-4, adamw_wd=1e-2)
+            decay_params = {id(p) for g in adam_grps if g["weight_decay"] > 0.0 for p in g["params"]}
+            post_norm_params = [p for name, p in model.named_parameters() if "post_norm" in name]
+            assert len(post_norm_params) == 3 * cfg.n_layers
+            assert all(id(p) in decay_params for p in post_norm_params)
+        ckpt = tmp_path / f"peri_{int(peri_ln)}.safetensors"
+        export_safetensors(model, ckpt, include_critic=True)
+        reloaded = load_safetensors(ckpt, require_critic=True).eval()
+        assert reloaded.cfg.peri_ln is peri_ln
+        out2 = reloaded(obs, tok, mask)
+        assert torch.allclose(out["logits"], out2["logits"], atol=1e-6)

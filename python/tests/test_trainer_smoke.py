@@ -11,7 +11,13 @@ import pytest
 import torch
 from retaim_sdk_train.net import load_safetensors
 from retaim_sdk_train.targets import compute_simultaneous_gae_z_targets
-from retaim_sdk_train.trainer import RetaimTrainer, evaluate_vs_baseline, preset_config
+from retaim_sdk_train.trainer import (
+    RetaimTrainer,
+    _compute_pure_mc_targets,
+    _shaping_scale_at,
+    evaluate_vs_baseline,
+    preset_config,
+)
 
 
 def test_trainer_cpu_smoke_u1_to_u5_and_eval_harness(tmp_path: Path) -> None:
@@ -129,3 +135,49 @@ def test_pfsp_zero_kl_tax_and_gate5_and_resume_roundtrip(tmp_path: Path) -> None
     t2.sp_s0_wins = 180.0
     with pytest.raises(RuntimeError, match="Gate 5"):
         t2.run_update(6)
+
+
+def test_shaping_decay_and_pure_mc_targets_uncontaminated(tmp_path: Path) -> None:
+    assert abs(_shaping_scale_at(1, 100, 0.2, 0.25) - 0.2) < 1e-8
+    assert 0.0 < _shaping_scale_at(13, 100, 0.2, 0.25) < 0.2
+    assert _shaping_scale_at(26, 100, 0.2, 0.25) == 0.0
+    assert _shaping_scale_at(100, 100, 0.2, 0.25) == 0.0
+
+    done_s = torch.tensor(
+        [
+            [0.0, 0.0],
+            [0.0, 1.0],
+            [1.0, 0.0],
+            [0.0, 0.0],
+            [1.0, 1.0],
+        ]
+    )
+    term_s = torch.tensor(
+        [
+            [0.0, 0.0],
+            [0.0, -1.0],
+            [1.0, 0.0],
+            [0.0, 0.0],
+            [-1.0, 1.0],
+        ]
+    )
+    pure_z = _compute_pure_mc_targets(done_s, term_s)
+    assert torch.equal(pure_z[:, 0], torch.tensor([1.0, 1.0, 1.0, -1.0, -1.0]))
+    assert torch.equal(pure_z[:, 1], torch.tensor([-1.0, -1.0, 1.0, 1.0, 1.0]))
+
+    cfg = preset_config(
+        "cpu-smoke",
+        num_envs=4,
+        rollout_len=8,
+        total_updates=4,
+        shaping_scale_init=0.15,
+        shaping_decay_frac=0.5,
+        gamma=1.0,
+        save_dir=str(tmp_path / "shaping_run"),
+        save_every=0,
+        eval_every=0,
+    )
+    trainer = RetaimTrainer(cfg)
+    history = trainer.train()
+    assert history[0]["shaping_scale"] == pytest.approx(0.15)
+    assert history[-1]["shaping_scale"] == 0.0

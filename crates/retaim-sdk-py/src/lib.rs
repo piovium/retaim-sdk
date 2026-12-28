@@ -153,16 +153,26 @@ pub struct PyPokeBatchEnv {
 #[pymethods]
 impl PyPokeBatchEnv {
     #[new]
-    #[pyo3(signature = (num_envs, seed=42, max_turns=150, shaping_gamma=1.0))]
-    pub fn new(num_envs: usize, seed: u64, max_turns: u16, shaping_gamma: f32) -> PyResult<Self> {
+    #[pyo3(signature = (num_envs, seed=42, max_turns=150, shaping_gamma=1.0, shaping_scale=0.0))]
+    pub fn new(
+        num_envs: usize,
+        seed: u64,
+        max_turns: u16,
+        shaping_gamma: f32,
+        shaping_scale: f32,
+    ) -> PyResult<Self> {
         if num_envs == 0 {
             return Err(PyValueError::new_err("num_envs must be >= 1"));
+        }
+        if !shaping_scale.is_finite() {
+            return Err(PyValueError::new_err("shaping_scale must be finite"));
         }
         let n_act = checked_mul_usize(2, num_envs, "action_scratch")?;
         let data = Arc::new(RandbatsData::load_default());
         let kernel = PokeKernel::new(data, max_turns);
         let env = BatchEnv::new(kernel, PokeSpawner, PokeEncoder, num_envs, seed)
-            .with_shaping_gamma(shaping_gamma);
+            .with_shaping_gamma(shaping_gamma)
+            .with_shaping_scale(shaping_scale);
         let buf = StepBuffers::allocate(num_envs, &env.encoder);
         let action_scratch = vec![0usize; n_act];
         Ok(Self {
@@ -170,6 +180,14 @@ impl PyPokeBatchEnv {
             buf,
             action_scratch,
         })
+    }
+
+    pub fn set_shaping_scale(&mut self, scale: f32) -> PyResult<()> {
+        if !scale.is_finite() {
+            return Err(PyValueError::new_err("shaping_scale must be finite"));
+        }
+        self.env.set_shaping_scale(scale);
+        Ok(())
     }
 
     pub fn num_envs(&self) -> usize {

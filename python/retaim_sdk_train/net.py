@@ -38,10 +38,10 @@ ARCH_PLAIN_CORE_CTX = "plain-core-ctx"
 
 
 class RMSNorm(nn.Module):
-    def __init__(self, dim: int, eps: float = 1e-6) -> None:
+    def __init__(self, dim: int, eps: float = 1e-6, init_scale: float = 1.0) -> None:
         super().__init__()
         self.eps = eps
-        self.weight = nn.Parameter(torch.ones(dim))
+        self.weight = nn.Parameter(torch.full((dim,), float(init_scale)))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x_f = x.float()
@@ -66,6 +66,7 @@ class PlainCoreCtxConfig:
     hl_sigma_ratio: float = 0.75
     radial_soft_cap: float = 30.0
     qk_norm: bool = True
+    peri_ln: bool = True
 
     def __post_init__(self) -> None:
         if self.global_dim < 1:
@@ -120,7 +121,16 @@ class PlainCoreCtxConfig:
 class CoreCtxBlock(nn.Module):
     """Pre-RMSNorm Cross-Attention (core->ctx) + Self-Attention (core) + ReLU^2 FFN."""
 
-    def __init__(self, d_model: int, n_heads: int, ffn_mult: int, qk_norm: bool) -> None:
+    def __init__(
+        self,
+        d_model: int,
+        n_heads: int,
+        ffn_mult: int,
+        qk_norm: bool,
+        *,
+        peri_ln: bool = True,
+        n_layers: int = 1,
+    ) -> None:
         super().__init__()
         if d_model % n_heads != 0:
             raise ValueError(f"d_model ({d_model}) must be divisible by n_heads ({n_heads})")
@@ -128,6 +138,7 @@ class CoreCtxBlock(nn.Module):
         self.n_heads = n_heads
         self.head_dim = d_model // n_heads
         self.qk_norm = qk_norm
+        post_scale = 1.0 / math.sqrt(3.0 * max(1, n_layers))
 
         self.cross_norm_q = RMSNorm(d_model)
         self.cross_norm_kv = RMSNorm(d_model)
@@ -136,17 +147,20 @@ class CoreCtxBlock(nn.Module):
         self.cross_o = nn.Linear(d_model, d_model, bias=False)
         self.cross_q_norm = RMSNorm(self.head_dim) if qk_norm else nn.Identity()
         self.cross_k_norm = RMSNorm(self.head_dim) if qk_norm else nn.Identity()
+        self.cross_post_norm = RMSNorm(d_model, init_scale=post_scale) if peri_ln else nn.Identity()
 
         self.self_norm = RMSNorm(d_model)
         self.qkv = nn.Linear(d_model, 3 * d_model, bias=False)
         self.o_proj = nn.Linear(d_model, d_model, bias=False)
         self.self_q_norm = RMSNorm(self.head_dim) if qk_norm else nn.Identity()
         self.self_k_norm = RMSNorm(self.head_dim) if qk_norm else nn.Identity()
+        self.self_post_norm = RMSNorm(d_model, init_scale=post_scale) if peri_ln else nn.Identity()
 
         ffn_dim = d_model * ffn_mult
         self.ffn_norm = RMSNorm(d_model)
         self.relu_fc1 = nn.Linear(d_model, ffn_dim, bias=False)
         self.relu_fc2 = nn.Linear(ffn_dim, d_model, bias=False)
+        self.ffn_post_norm = RMSNorm(d_model, init_scale=post_scale) if peri_ln else nn.Identity()
 
     def _split_heads(self, x: torch.Tensor) -> torch.Tensor:
         b, s, _ = x.shape
@@ -166,7 +180,7 @@ class CoreCtxBlock(nn.Module):
             q = self.cross_q_norm(q)
             v = self._split_heads(v)
             cross_out = F.scaled_dot_product_attention(q, k, v)
-            core = core + self.cross_o(self._merge_heads(cross_out))
+            core = core + self.cross_post_norm(self.cross_o(self._merge_heads(cross_out)))
 
         # 2. Self-Attention over core.
         qkv = self.qkv(self.self_norm(core))
@@ -175,11 +189,11 @@ class CoreCtxBlock(nn.Module):
         k = self.self_k_norm(self._split_heads(k))
         v = self._split_heads(v)
         self_out = F.scaled_dot_product_attention(q, k, v)
-        core = core + self.o_proj(self._merge_heads(self_out))
+        core = core + self.self_post_norm(self.o_proj(self._merge_heads(self_out)))
 
         # 3. ReLU^2 FFN.
         h = F.relu(self.relu_fc1(self.ffn_norm(core)))
-        core = core + self.relu_fc2(h * h)
+        core = core + self.ffn_post_norm(self.relu_fc2(h * h))
         return core
 
 
@@ -195,9 +209,20 @@ class PlainCoreCtxNet(nn.Module):
         self.token_fc = nn.Linear(max(1, cfg.token_feat_dim), d, bias=True)
         self.pos_emb = nn.Parameter(torch.randn(1, max(1, cfg.num_tokens), d) * 0.02)
         self.global_fc = nn.Linear(max(1, cfg.global_dim), d, bias=True)
+        self.embed_norm = RMSNorm(d)
 
         self.blocks = nn.ModuleList(
-            [CoreCtxBlock(d, cfg.n_heads, cfg.ffn_mult, cfg.qk_norm) for _ in range(cfg.n_layers)]
+            [
+                CoreCtxBlock(
+                    d,
+                    cfg.n_heads,
+                    cfg.ffn_mult,
+                    cfg.qk_norm,
+                    peri_ln=cfg.peri_ln,
+                    n_layers=cfg.n_layers,
+                )
+                for _ in range(cfg.n_layers)
+            ]
         )
 
         self.actor_norm = RMSNorm(d)
@@ -258,8 +283,8 @@ class PlainCoreCtxNet(nn.Module):
         x = self.token_emb(clamped_ids) + self.token_fc(tok_feat) + self.pos_emb[:, : cfg.num_tokens, :]
         g_proj = self.global_fc(g_feat)
 
-        core = x[:, : cfg.core_tokens, :] + g_proj.unsqueeze(1)
-        ctx = x[:, cfg.core_tokens :, :]
+        core = self.embed_norm(x[:, : cfg.core_tokens, :] + g_proj.unsqueeze(1))
+        ctx = self.embed_norm(x[:, cfg.core_tokens :, :])
         for blk in self.blocks:
             core = blk(core, ctx)
 

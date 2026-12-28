@@ -57,12 +57,15 @@ class TrainConfig:
     lr: float = 3e-4
     adamw_lr: float = 3e-4
     weight_decay: float = 1e-2
+    soap_freq: int = 20
     gamma: float = 0.995
     gae_lambda: float = 0.95
     rnad_eta: float = 0.05
+    rnad_eta_end: float | None = None
     rnad_reg_interval: int = 50
     clip_eps: float = 0.2
     ent_coef: float = 0.01
+    ent_coef_end: float | None = None
     vf_coef: float = 0.5
     pub_vf_coef: float = 0.25
     ppo_epochs: int = 2
@@ -74,6 +77,9 @@ class TrainConfig:
     ppg_max_steps: int = 8
     ppg_micro_bsz: int = 2048
     ppg_beta_clone: float = 1.0
+    shaping_scale_init: float = 0.0
+    shaping_decay_frac: float = 0.25
+    compile_mode: str = "none"
     ema_decay: float = 0.995
     ema_taper_end: float = 0.80
     wsd_decay_frac: float = 0.20
@@ -81,6 +87,7 @@ class TrainConfig:
     n_heads: int = 4
     n_layers: int = 2
     ffn_mult: int = 2
+    peri_ln: bool = True
     device: str = "cpu"
     amp_bf16: bool = False
     seed: int = 42
@@ -99,35 +106,47 @@ def preset_config(name: str, **overrides: Any) -> TrainConfig:
     elif name == "blackwell-poke":
         cfg = TrainConfig(
             preset=name,
-            num_envs=256,
+            num_envs=512,
             rollout_len=64,
-            total_updates=400,
+            total_updates=1200,
             pfsp_frac=0.25,
-            pfsp_snapshot_every=10,
+            pfsp_snapshot_every=15,
             optimizer="sliced-soap",
-            lr=3e-4,
-            adamw_lr=3e-4,
+            lr=2e-4,
+            adamw_lr=2e-4,
             weight_decay=1e-2,
-            gamma=0.995,
+            soap_freq=20,
+            gamma=1.0,
             gae_lambda=0.95,
-            rnad_eta=0.05,
+            rnad_eta=0.025,
+            rnad_eta_end=0.008,
             rnad_reg_interval=40,
-            ppo_epochs=2,
+            ent_coef=0.015,
+            ent_coef_end=0.004,
+            vf_coef=0.25,
+            pub_vf_coef=0.25,
+            max_grad_norm=0.5,
+            ppo_epochs=1,
             minibatches=8,
             ppg_every=4,
             ppg_epochs=1,
             ppg_lr=1e-4,
             ppg_max_steps=8,
+            ppg_micro_bsz=4096,
+            shaping_scale_init=0.15,
+            shaping_decay_frac=0.25,
+            compile_mode="default",
             d_model=256,
             n_heads=8,
             n_layers=6,
             ffn_mult=2,
+            peri_ln=True,
             device="cuda",
             amp_bf16=True,
-            save_every=50,
+            save_every=100,
             eval_every=100,
             eval_games=256,
-            eval_baseline="random",
+            eval_baseline="blind_eval_1ply",
         )
     else:
         raise ValueError(f"Unknown preset: {name}")
@@ -204,6 +223,60 @@ def _ema_decay_at(update: int, total_updates: int, cfg: TrainConfig) -> float:
     rem = max(1, total_updates - decay_start)
     prog = min(1.0, float(update - decay_start) / float(rem))
     return cfg.ema_decay + prog * (cfg.ema_taper_end - cfg.ema_decay)
+
+
+def _wsd_taper_value(start: float, end: float | None, update: int, total_updates: int, decay_frac: float) -> float:
+    if end is None:
+        return float(start)
+    decay_start = int(total_updates * (1.0 - max(0.0, min(0.9, decay_frac))))
+    if update <= decay_start:
+        return float(start)
+    rem = max(1, total_updates - decay_start)
+    prog = min(1.0, float(update - decay_start) / float(rem))
+    cos_w = 0.5 * (1.0 + math.cos(math.pi * prog))
+    return float(end + (start - end) * cos_w)
+
+
+def _shaping_scale_at(update: int, total_updates: int, init_scale: float, decay_frac: float) -> float:
+    if init_scale <= 0.0 or decay_frac <= 0.0:
+        return 0.0
+    decay_end = max(1, int(total_updates * decay_frac))
+    if update > decay_end:
+        return 0.0
+    return float(max(0.0, init_scale * (1.0 - float(update - 1) / float(decay_end))))
+
+
+def _compute_pure_mc_targets(done_s: torch.Tensor, term_s: torch.Tensor) -> torch.Tensor:
+    """Compute exact unshaped per-episode terminal outcome `z_mc` for every grounded frame."""
+    t_len, s_cnt = int(done_s.shape[0]), int(done_s.shape[1])
+    pure_z = torch.zeros((t_len, s_cnt), dtype=torch.float32)
+    z_cur = torch.zeros((s_cnt,), dtype=torch.float32)
+    for t in range(t_len - 1, -1, -1):
+        d_row = done_s[t] > 0.5
+        z_cur = torch.where(d_row, term_s[t], z_cur)
+        pure_z[t] = z_cur
+    return pure_z
+
+
+def _copy_params_inplace_(dst: PlainCoreCtxNet, src: PlainCoreCtxNet) -> None:
+    with torch.no_grad():
+        for p_d, p_s in zip(dst.parameters(), src.parameters(), strict=True):
+            p_d.copy_(p_s.detach())
+
+
+def _copy_state_dict_inplace_(dst: PlainCoreCtxNet, state_dict: dict[str, torch.Tensor]) -> None:
+    dst_params = dict(dst.named_parameters())
+    expected = set(dst_params.keys())
+    actual = set(state_dict.keys())
+    missing = expected - actual
+    extra = actual - expected
+    if missing or extra:
+        raise ValueError(
+            f"State dict key mismatch in _copy_state_dict_inplace_: missing={sorted(missing)}, extra={sorted(extra)}"
+        )
+    with torch.no_grad():
+        for name, p_d in dst_params.items():
+            p_d.copy_(state_dict[name].to(device=p_d.device, dtype=p_d.dtype))
 
 
 @torch.no_grad()
@@ -320,7 +393,9 @@ class RetaimTrainer:
         if self.device.type == "cuda":
             torch.set_float32_matmul_precision("high")
 
-        self.env = _native.PyPokeBatchEnv(cfg.num_envs, cfg.seed, cfg.max_turns, 1.0)
+        self.env = _native.PyPokeBatchEnv(
+            cfg.num_envs, cfg.seed, cfg.max_turns, cfg.gamma, _shaping_scale_at(1, cfg.total_updates, cfg.shaping_scale_init, cfg.shaping_decay_frac)
+        )
         self.layout = self.env.layout()
         self.net_cfg = PlainCoreCtxConfig.from_layout(
             self.layout,
@@ -328,6 +403,7 @@ class RetaimTrainer:
             n_heads=cfg.n_heads,
             n_layers=cfg.n_layers,
             ffn_mult=cfg.ffn_mult,
+            peri_ln=cfg.peri_ln,
         )
 
         self.net = PlainCoreCtxNet(self.net_cfg).to(self.device)
@@ -338,17 +414,44 @@ class RetaimTrainer:
             for p in m.parameters():
                 p.requires_grad_(False)
 
+        self._net_rollout_fn: Any = self.net
+        self._opp_rollout_fn: Any = self.pfsp_opp_net
+        self._reg_fn: Any = self.reg_net
+        self._net_train_fn: Any = self.net
+        if cfg.compile_mode != "none" and self.device.type == "cuda":
+            self._net_rollout_fn = torch.compile(self.net, mode=cfg.compile_mode)
+            self._opp_rollout_fn = torch.compile(self.pfsp_opp_net, mode=cfg.compile_mode)
+            self._reg_fn = torch.compile(self.reg_net, mode=cfg.compile_mode, dynamic=True)
+            self._net_train_fn = torch.compile(self.net, mode=cfg.compile_mode, dynamic=True)
+
         self.split = SimultaneousRolloutSplit(cfg.num_envs, cfg.pfsp_frac)
+        self._l_idx_dev = self.split.learner_flat_idx.to(self.device)
+        self._o_idx_dev = self.split.opp_flat_idx.to(self.device)
         self.pfsp_pool = PfspPool(seed=cfg.seed + 17)
         self.active_opp_entry: PfspEntry | None = self.pfsp_pool.add_snapshot(self.net, update=0)
-        self.pfsp_opp_net.load_state_dict(self.active_opp_entry.cpu_state, strict=False)
+        _copy_state_dict_inplace_(self.pfsp_opp_net, self.active_opp_entry.cpu_state)
 
         self.deferred_mc = DeferredMcBuffer(num_streams=2 * cfg.num_envs)
         self.optimizers, self.base_lrs = self._build_optimizers()
-        # Dedicated Lean-PPG auxiliary optimizer so PPO momentum / SOAP stats stay uncorrupted.
-        self.ppg_optimizer = torch.optim.AdamW(
-            self.net.parameters(), lr=cfg.ppg_lr, betas=(0.9, 0.95), weight_decay=0.0
-        )
+        # Dedicated Lean-PPG auxiliary optimizer with mild weight decay on weights & post_norms.
+        ppg_decay: list[torch.nn.Parameter] = []
+        ppg_nodecay: list[torch.nn.Parameter] = []
+        for pname, p in self.net.named_parameters():
+            if not p.requires_grad:
+                continue
+            lname = pname.lower()
+            if "post_norm" in lname or (
+                p.ndim >= 2 and "emb" not in lname and "norm" not in lname and "bias" not in lname
+            ):
+                ppg_decay.append(p)
+            else:
+                ppg_nodecay.append(p)
+        ppg_groups: list[dict[str, Any]] = []
+        if ppg_decay:
+            ppg_groups.append({"params": ppg_decay, "lr": cfg.ppg_lr, "weight_decay": 1e-3})
+        if ppg_nodecay:
+            ppg_groups.append({"params": ppg_nodecay, "lr": cfg.ppg_lr, "weight_decay": 0.0})
+        self.ppg_optimizer = torch.optim.AdamW(ppg_groups, betas=(0.9, 0.95))
         self.ppg_base_lr = float(cfg.ppg_lr)
         self.gate = HealthGateState(
             HealthGateConfig(
@@ -381,12 +484,17 @@ class RetaimTrainer:
         self._rb_act = torch.empty((t_len, n, 2), dtype=torch.int64)
         self._rb_old_lp = torch.empty((t_len, n, 2), dtype=torch.float32)
         self._rb_val = torch.empty((t_len, n, 2), dtype=torch.float32)
-        self._rb_vpub = torch.empty((t_len, n, 2), dtype=torch.float32)
+        self._rb_logits = torch.empty((t_len, n, 2, c.action_dim), dtype=torch.float32)
         self._rb_kl = torch.empty((t_len, n, 2), dtype=torch.float32)
         self._rb_rew = torch.empty((t_len, n, 2), dtype=torch.float32)
         self._rb_done = torch.empty((t_len, n), dtype=torch.float32)
         self._rb_trunc = torch.empty((t_len, n), dtype=torch.float32)
         self._rb_term = torch.empty((t_len, n, 2), dtype=torch.float32)
+
+        self._dev_act = torch.zeros((t_len, 2 * n), dtype=torch.int64, device=self.device)
+        self._dev_old_lp = torch.zeros((t_len, 2 * n), dtype=torch.float32, device=self.device)
+        self._dev_val = torch.zeros((t_len, 2 * n), dtype=torch.float32, device=self.device)
+        self._dev_logits = torch.zeros((t_len, 2 * n, c.action_dim), dtype=torch.float32, device=self.device)
 
         self.env.observe_into_ptrs(
             self._obs_cpu.data_ptr(),
@@ -409,6 +517,7 @@ class RetaimTrainer:
                 weight_decay=cfg.weight_decay,
                 adamw_lr=cfg.adamw_lr,
                 adamw_wd=cfg.weight_decay,
+                precondition_frequency=cfg.soap_freq,
             )
             opts: list[torch.optim.Optimizer] = []
             if s_grps:
@@ -442,68 +551,58 @@ class RetaimTrainer:
         for g in self.ppg_optimizer.param_groups:
             g["lr"] = self.ppg_base_lr * scale
 
-    def _sample_learner_and_opp(
+    def _sample_rollout_step_into(
         self,
+        t: int,
         obs_2: torch.Tensor,
         tok_2: torch.Tensor,
         mask_2: torch.Tensor,
         priv_2: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Run learner (`2*N_sp + N_pfsp`) + frozen PFSP opp (`N_pfsp`) on current `[N, 2, ...]` state."""
+    ) -> None:
+        """Run learner (`2*N_sp + N_pfsp`) + frozen PFSP opp (`N_pfsp`) on step `t`.
+
+        Transfers ONLY sampled actions `[N, 2]` to CPU per step; `old_lp`, `v_crit`, and
+        `logits` stay resident on device until the rollout finishes.
+        """
         n = self.cfg.num_envs
-        l_idx = self.split.learner_flat_idx
-        o_idx = self.split.opp_flat_idx
+        l_idx = self._l_idx_dev
+        o_idx = self._o_idx_dev
         nb = self.use_pin
 
-        obs_f = obs_2.view(2 * n, -1)
-        tok_f = tok_2.view(2 * n, -1)
-        mask_f = mask_2.view(2 * n, -1)
-        priv_f = priv_2.view(2 * n, -1)
-
-        actions_f = torch.zeros((2 * n,), dtype=torch.int64)
-        old_lp_f = torch.zeros((2 * n,), dtype=torch.float32)
-        v_crit_f = torch.zeros((2 * n,), dtype=torch.float32)
-        v_pub_f = torch.zeros((2 * n,), dtype=torch.float32)
-        kl_reg_f = torch.zeros((2 * n,), dtype=torch.float32)
+        obs_d = obs_2.view(2 * n, -1).to(self.device, non_blocking=nb)
+        tok_d = tok_2.view(2 * n, -1).to(self.device, non_blocking=nb)
+        mask_d = mask_2.view(2 * n, -1).to(self.device, non_blocking=nb)
+        priv_d = priv_2.view(2 * n, -1).to(self.device, non_blocking=nb)
 
         with torch.no_grad():
-            lo = obs_f[l_idx].to(self.device, non_blocking=nb)
-            lt = tok_f[l_idx].to(self.device, non_blocking=nb)
-            lm = mask_f[l_idx].to(self.device, non_blocking=nb)
-            lpv = priv_f[l_idx].to(self.device, non_blocking=nb)
+            lo = obs_d.index_select(0, l_idx)
+            lt = tok_d.index_select(0, l_idx)
+            lm = mask_d.index_select(0, l_idx)
+            lpv = priv_d.index_select(0, l_idx)
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.use_amp):
-                out_l = self.net(lo, lt, lm, lpv)
-                out_r = self.reg_net(lo, lt, lm)
+                out_l = self._net_rollout_fn(lo, lt, lm, lpv)
             log_p_l, _ = _masked_log_probs_and_entropy(out_l["logits"], lm)
             probs_l = _masked_probs(log_p_l, lm)
             sampled_l = torch.multinomial(probs_l, num_samples=1).squeeze(-1)
             chosen_lp_l = log_p_l.gather(-1, sampled_l.unsqueeze(-1)).squeeze(-1)
-            kl_l = _masked_kl(out_l["logits"], out_r["logits"], lm)
 
-            actions_f[l_idx] = sampled_l.to("cpu")
-            old_lp_f[l_idx] = chosen_lp_l.to("cpu", dtype=torch.float32)
-            v_crit_f[l_idx] = out_l["v_crit"].to("cpu", dtype=torch.float32)
-            v_pub_f[l_idx] = out_l["v_pub"].to("cpu", dtype=torch.float32)
-            kl_reg_f[l_idx] = kl_l.to("cpu", dtype=torch.float32)
+            self._dev_act[t].index_copy_(0, l_idx, sampled_l)
+            self._dev_old_lp[t].index_copy_(0, l_idx, chosen_lp_l.float())
+            self._dev_val[t].index_copy_(0, l_idx, out_l["v_crit"].float())
+            self._dev_logits[t].index_copy_(0, l_idx, out_l["logits"].float())
 
             if o_idx.numel() > 0:
-                oo = obs_f[o_idx].to(self.device, non_blocking=nb)
-                ot = tok_f[o_idx].to(self.device, non_blocking=nb)
-                om = mask_f[o_idx].to(self.device, non_blocking=nb)
+                oo = obs_d.index_select(0, o_idx)
+                ot = tok_d.index_select(0, o_idx)
+                om = mask_d.index_select(0, o_idx)
                 with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.use_amp):
-                    out_o = self.pfsp_opp_net(oo, ot, om)
+                    out_o = self._opp_rollout_fn(oo, ot, om)
                 log_p_o, _ = _masked_log_probs_and_entropy(out_o["logits"], om)
                 probs_o = _masked_probs(log_p_o, om)
                 sampled_o = torch.multinomial(probs_o, num_samples=1).squeeze(-1)
-                actions_f[o_idx] = sampled_o.to("cpu")
+                self._dev_act[t].index_copy_(0, o_idx, sampled_o)
 
-        return (
-            actions_f.view(n, 2),
-            old_lp_f.view(n, 2),
-            v_crit_f.view(n, 2),
-            v_pub_f.view(n, 2),
-            kl_reg_f.view(n, 2),
-        )
+        self._act_cpu.copy_(self._dev_act[t].view(n, 2).to("cpu"))
 
     def _collect_rollout(self) -> tuple[torch.Tensor, float]:
         t_len = self.cfg.rollout_len
@@ -523,15 +622,9 @@ class RetaimTrainer:
             self._rb_priv[t].copy_(self._priv_cpu)
             self._rb_acted[t].copy_(self._acted_cpu)
 
-            actions, old_lp, v_crit, v_pub, kl_reg = self._sample_learner_and_opp(
-                self._obs_cpu, self._tok_cpu, self._mask_cpu, self._priv_cpu
+            self._sample_rollout_step_into(
+                t, self._obs_cpu, self._tok_cpu, self._mask_cpu, self._priv_cpu
             )
-            self._rb_act[t].copy_(actions)
-            self._rb_old_lp[t].copy_(old_lp)
-            self._rb_val[t].copy_(v_crit)
-            self._rb_vpub[t].copy_(v_pub)
-            self._rb_kl[t].copy_(kl_reg)
-            self._act_cpu.copy_(actions)
 
             self.env.step_into_ptrs(
                 self._act_cpu.data_ptr(),
@@ -568,6 +661,31 @@ class RetaimTrainer:
         if opp_games > 0 and self.active_opp_entry is not None:
             self.active_opp_entry.record_batch(opp_games, opp_learner_score)
 
+        # Single bulk transfer from device to CPU rollout buffers.
+        self._rb_act.copy_(self._dev_act.view(t_len, n, 2).to("cpu"))
+        self._rb_old_lp.copy_(self._dev_old_lp.view(t_len, n, 2).to("cpu"))
+        self._rb_val.copy_(self._dev_val.view(t_len, n, 2).to("cpu"))
+        self._rb_logits.copy_(self._dev_logits.view(t_len, n, 2, -1).to("cpu"))
+
+        # Post-rollout batched `reg_net` KL on self-play envs only (chunked on `t` to avoid huge copy).
+        self._rb_kl.zero_()
+        n_sp = self.split.n_sp
+        if n_sp > 0:
+            rows_per_t = n_sp * 2
+            t_step = max(1, 8192 // max(1, rows_per_t))
+            with torch.no_grad():
+                for t_s in range(0, t_len, t_step):
+                    t_e = min(t_len, t_s + t_step)
+                    n_rows = (t_e - t_s) * rows_per_t
+                    ro = self._rb_obs[t_s:t_e, :n_sp].reshape(n_rows, -1).to(self.device, non_blocking=nb)
+                    rt = self._rb_tok[t_s:t_e, :n_sp].reshape(n_rows, -1).to(self.device, non_blocking=nb)
+                    rm = self._rb_mask[t_s:t_e, :n_sp].reshape(n_rows, -1).to(self.device, non_blocking=nb)
+                    rl = self._rb_logits[t_s:t_e, :n_sp].reshape(n_rows, -1).to(self.device, non_blocking=nb)
+                    with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.use_amp):
+                        reg_out = self._reg_fn(ro, rt, rm)
+                    kl_chunk = _masked_kl(rl, reg_out["logits"], rm).to("cpu", dtype=torch.float32)
+                    self._rb_kl[t_s:t_e, :n_sp].copy_(kl_chunk.view(t_e - t_s, n_sp, 2))
+
         last_vals = torch.zeros((n, 2), dtype=torch.float32)
         with torch.no_grad():
             lo = self._obs_cpu.view(2 * n, -1).to(self.device, non_blocking=nb)
@@ -575,7 +693,7 @@ class RetaimTrainer:
             lm = self._mask_cpu.view(2 * n, -1).to(self.device, non_blocking=nb)
             lpv = self._priv_cpu.view(2 * n, -1).to(self.device, non_blocking=nb)
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.use_amp):
-                out_last = self.net(lo, lt, lm, lpv)
+                out_last = self._net_train_fn(lo, lt, lm, lpv)
             last_vals.copy_(out_last["v_crit"].to("cpu", dtype=torch.float32).view(n, 2))
 
         trunc_rate = (trunc_total / done_total) if done_total > 0.0 else 0.0
@@ -584,9 +702,14 @@ class RetaimTrainer:
     def run_update(self, update: int) -> dict[str, Any]:
         cfg = self.cfg
         self._set_lr_scale(_lr_schedule_mult(update, cfg.total_updates, cfg.wsd_decay_frac))
+        cur_ent_coef = _wsd_taper_value(cfg.ent_coef, cfg.ent_coef_end, update, cfg.total_updates, cfg.wsd_decay_frac)
+        cur_rnad_eta = _wsd_taper_value(cfg.rnad_eta, cfg.rnad_eta_end, update, cfg.total_updates, cfg.wsd_decay_frac)
+        cur_shaping = _shaping_scale_at(update, cfg.total_updates, cfg.shaping_scale_init, cfg.shaping_decay_frac)
+        self.env.set_shaping_scale(cur_shaping)
+
         if update > 1 and cfg.rnad_reg_interval > 0 and (update - 1) % cfg.rnad_reg_interval == 0:
-            self.reg_net.load_state_dict(snapshot_net_cpu(self.net), strict=False)
-            self.reg_net.to(self.device).eval()
+            _copy_params_inplace_(self.reg_net, self.net)
+            self.reg_net.eval()
 
         # Decouple snapshot insertion cadence from opponent resampling (diverse opp every update).
         if self.split.n_opp_rows > 0 and update > 1:
@@ -595,15 +718,13 @@ class RetaimTrainer:
             nxt = self.pfsp_pool.sample()
             if nxt is not None:
                 self.active_opp_entry = nxt
-                self.pfsp_opp_net.load_state_dict(nxt.cpu_state, strict=False)
-                self.pfsp_opp_net.to(self.device).eval()
+                _copy_state_dict_inplace_(self.pfsp_opp_net, nxt.cpu_state)
+                self.pfsp_opp_net.eval()
 
         last_vals, trunc_rate = self._collect_rollout()
 
         # Zero R-NaD KL penalty on PFSP envs so learner advantages stay on the exact zero-sum scale.
-        kl_for_gae = self._rb_kl.clone()
-        if self.split.n_pfsp > 0:
-            kl_for_gae[:, self.split.n_sp :, :] = 0.0
+        kl_for_gae = self._rb_kl
 
         tgt = compute_simultaneous_gae_z_targets(
             self._rb_rew,
@@ -613,7 +734,7 @@ class RetaimTrainer:
             self._rb_acted,
             last_vals,
             last_vals,
-            rnad_eta=cfg.rnad_eta,
+            rnad_eta=cur_rnad_eta,
             gamma=cfg.gamma,
             gae_lambda=cfg.gae_lambda,
         )
@@ -624,6 +745,7 @@ class RetaimTrainer:
         keep_mask = (tgt["policy_mask"] * learner_mask_2).view(t_len, s_cnt)
         done_s = self._rb_done.unsqueeze(-1).expand(t_len, n, 2).reshape(t_len, s_cnt)
         term_s = self._rb_term.view(t_len, s_cnt)
+        pure_z_s = _compute_pure_mc_targets(done_s, term_s)
 
         is_ppg_update = cfg.ppg_every > 0 and (update % cfg.ppg_every == 0)
         drain_now = is_ppg_update or (cfg.ppg_every == 0)
@@ -652,7 +774,8 @@ class RetaimTrainer:
         old_lp_l = self._rb_old_lp.view(t_len * s_cnt)[keep_idx]
         adv_l = tgt["advantages"].view(t_len * s_cnt)[keep_idx]
         ret_l = tgt["returns"].view(t_len * s_cnt)[keep_idx]
-        z_l = tgt["z_targets"].view(t_len * s_cnt)[keep_idx]
+        # Pure unshaped terminal outcomes keep `v_pub` and `DeferredMcBuffer` free of PBRS bias.
+        z_l = pure_z_s.view(t_len * s_cnt)[keep_idx]
         grounded_l = in_grounded.view(t_len * s_cnt)[keep_idx]
 
         # Accumulate non-PPG grounded frames into `deferred_mc` ready queue so zero samples drop.
@@ -732,7 +855,7 @@ class RetaimTrainer:
                     opt.zero_grad(set_to_none=True)
 
                 with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.use_amp):
-                    out = self.net(bo, bt, bm, bp, return_trunk_rms=True)
+                    out = self._net_train_fn(bo, bt, bm, bp, return_trunk_rms=True)
                 log_p, ent = _masked_log_probs_and_entropy(out["logits"], bm)
                 new_lp = log_p.gather(-1, ba.unsqueeze(-1)).squeeze(-1)
                 log_ratio = (new_lp - bolp).clamp(-10.0, 10.0)
@@ -767,7 +890,7 @@ class RetaimTrainer:
                 else:
                     pub_vf_loss = torch.zeros((), device=self.device)
                 ent_loss = ent.mean()
-                loss = pg_loss + cfg.vf_coef * vf_loss + cfg.pub_vf_coef * pub_vf_loss - cfg.ent_coef * ent_loss
+                loss = pg_loss + cfg.vf_coef * vf_loss + cfg.pub_vf_coef * pub_vf_loss - cur_ent_coef * ent_loss
                 loss.backward()
 
                 if update == 1 and epoch == 0 and mb_i == 0:
@@ -812,6 +935,9 @@ class RetaimTrainer:
             "ppg_loss": ppg_loss_val,
             "trunk_rms": last_trunk_rms,
             "trunc_rate": trunc_rate,
+            "ent_coef": cur_ent_coef,
+            "rnad_eta": cur_rnad_eta,
+            "shaping_scale": cur_shaping,
             "gate_u1_akl": self.gate.last_akl,
             "gate_u1_abs_lp": self.gate.last_mean_abs_lp_diff,
             "mc_in_grounded": mc_stats["in_grounded"],
@@ -1017,8 +1143,8 @@ class RetaimTrainer:
             nxt = self.pfsp_pool.sample()
             if nxt is not None:
                 self.active_opp_entry = nxt
-                self.pfsp_opp_net.load_state_dict(nxt.cpu_state, strict=True)
-                self.pfsp_opp_net.to(self.device).eval()
+                _copy_state_dict_inplace_(self.pfsp_opp_net, nxt.cpu_state)
+                self.pfsp_opp_net.eval()
 
         meta = json.loads((gen_dir / "meta.json").read_text(encoding="utf-8"))
         self.total_env_steps = int(meta.get("total_env_steps", 0))
@@ -1031,7 +1157,15 @@ class RetaimTrainer:
         # Resalt RNG & env seed on resume so continued training draws fresh games immediately.
         resume_seed = (self.cfg.seed ^ (start_update * 0x9E37_79B9)) & 0xFFFF_FFFF_FFFF_FFFF
         torch.manual_seed(int(resume_seed & 0x7FFF_FFFF))
-        self.env = _native.PyPokeBatchEnv(self.cfg.num_envs, resume_seed, self.cfg.max_turns, 1.0)
+        self.env = _native.PyPokeBatchEnv(
+            self.cfg.num_envs,
+            resume_seed,
+            self.cfg.max_turns,
+            self.cfg.gamma,
+            _shaping_scale_at(
+                start_update + 1, self.cfg.total_updates, self.cfg.shaping_scale_init, self.cfg.shaping_decay_frac
+            ),
+        )
         self.env.observe_into_ptrs(
             self._obs_cpu.data_ptr(),
             self._tok_cpu.data_ptr(),
@@ -1110,6 +1244,26 @@ def main() -> None:
     ap.add_argument("--eval-games", type=int, default=None)
     ap.add_argument("--save-dir", type=str, default=None)
     ap.add_argument("--optimizer", type=str, default=None, choices=["sliced-soap", "sliced-muon", "adamw"])
+    ap.add_argument("--lr", type=float, default=None)
+    ap.add_argument("--adamw-lr", type=float, default=None)
+    ap.add_argument("--weight-decay", type=float, default=None)
+    ap.add_argument("--rnad-eta", type=float, default=None)
+    ap.add_argument("--rnad-eta-end", type=float, default=None)
+    ap.add_argument("--gamma", type=float, default=None)
+    ap.add_argument("--ppo-epochs", type=int, default=None)
+    ap.add_argument("--minibatches", type=int, default=None)
+    ap.add_argument("--soap-freq", type=int, default=None)
+    ap.add_argument("--shaping-scale", type=float, default=None)
+    ap.add_argument("--shaping-decay-frac", type=float, default=None)
+    ap.add_argument("--no-peri-ln", action="store_true")
+    ap.add_argument(
+        "--compile-mode",
+        type=str,
+        default=None,
+        choices=["none", "default", "max-autotune-no-cudagraphs"],
+    )
+    ap.add_argument("--ent-coef", type=float, default=None)
+    ap.add_argument("--ent-coef-end", type=float, default=None)
     ap.add_argument("--seed", type=int, default=None)
     ap.add_argument("--eval-baseline", type=str, default=None)
     ap.add_argument("--resume", type=str, default=None)
@@ -1131,6 +1285,20 @@ def main() -> None:
         ("eval_games", "eval_games"),
         ("save_dir", "save_dir"),
         ("optimizer", "optimizer"),
+        ("lr", "lr"),
+        ("adamw_lr", "adamw_lr"),
+        ("weight_decay", "weight_decay"),
+        ("rnad_eta", "rnad_eta"),
+        ("rnad_eta_end", "rnad_eta_end"),
+        ("gamma", "gamma"),
+        ("ppo_epochs", "ppo_epochs"),
+        ("minibatches", "minibatches"),
+        ("soap_freq", "soap_freq"),
+        ("shaping_scale", "shaping_scale_init"),
+        ("shaping_decay_frac", "shaping_decay_frac"),
+        ("compile_mode", "compile_mode"),
+        ("ent_coef", "ent_coef"),
+        ("ent_coef_end", "ent_coef_end"),
         ("seed", "seed"),
         ("eval_baseline", "eval_baseline"),
         ("resume", "resume_from"),
@@ -1139,6 +1307,13 @@ def main() -> None:
         v = getattr(args, flag)
         if v is not None:
             ov[field_name] = v
+    if args.no_peri_ln:
+        ov["peri_ln"] = False
+    # Avoid preset `*_end` accidentally ramping an overridden start coefficient upward.
+    if args.rnad_eta is not None and args.rnad_eta_end is None:
+        ov["rnad_eta_end"] = None
+    if args.ent_coef is not None and args.ent_coef_end is None:
+        ov["ent_coef_end"] = None
     cfg = preset_config(args.preset, **ov)
     trainer = RetaimTrainer(cfg)
     if isinstance(trainer.optimizers[0], (SlicedSOAP, SlicedMuon)):
