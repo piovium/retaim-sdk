@@ -14,3 +14,6 @@ poke-engine = { version = "0.0.48", features = ["terastallization"] }
 retaim-sdk-core = { path = "../../crates/retaim-sdk-core" }
 serde.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+retaim-sdk-search = { path = "../../crates/retaim-sdk-search" }

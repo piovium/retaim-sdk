@@ -72,6 +72,7 @@ class TrainConfig:
     ppg_epochs: int = 1
     ppg_lr: float = 1e-4
     ppg_max_steps: int = 8
+    ppg_micro_bsz: int = 2048
     ppg_beta_clone: float = 1.0
     ema_decay: float = 0.995
     ema_taper_end: float = 0.80
@@ -892,27 +893,34 @@ class RetaimTrainer:
 
         tot_loss = 0.0
         n_b = 0
+        micro_bsz = max(1, int(self.cfg.ppg_micro_bsz))
         for _ in range(max(1, epochs)):
             perm = torch.randperm(n_tot)
             for s in range(0, n_tot, mb_sz):
                 b = perm[s : s + mb_sz]
-                bo = p_obs[b].to(self.device, non_blocking=nb)
-                bt = p_tok[b].to(self.device, non_blocking=nb)
-                bm = p_mask[b].to(self.device, non_blocking=nb)
-                bz = p_z_hl[b].to(self.device, non_blocking=nb)
-                bol = old_logits_all[b].to(self.device, non_blocking=nb)
-
+                mb_len = int(b.numel())
                 # Dedicated auxiliary optimizer leaves PPO momentum / SOAP preconditioners untouched.
                 self.ppg_optimizer.zero_grad(set_to_none=True)
-                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.use_amp):
-                    out = self.net(bo, bt, bm)
-                v_pub_l = _hl_ce_loss(out["pub_hl_logits"], bz).mean()
-                kl_clone = _masked_kl(bol, out["logits"], bm).mean()
-                loss = v_pub_l + self.cfg.ppg_beta_clone * kl_clone
-                loss.backward()
+                mb_loss_val = 0.0
+                for sub_s in range(0, mb_len, micro_bsz):
+                    sb = b[sub_s : sub_s + micro_bsz]
+                    weight = float(sb.numel()) / float(mb_len)
+                    bo = p_obs[sb].to(self.device, non_blocking=nb)
+                    bt = p_tok[sb].to(self.device, non_blocking=nb)
+                    bm = p_mask[sb].to(self.device, non_blocking=nb)
+                    bz = p_z_hl[sb].to(self.device, non_blocking=nb)
+                    bol = old_logits_all[sb].to(self.device, non_blocking=nb)
+
+                    with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.use_amp):
+                        out = self.net(bo, bt, bm)
+                    v_pub_l = _hl_ce_loss(out["pub_hl_logits"], bz).mean()
+                    kl_clone = _masked_kl(bol, out["logits"], bm).mean()
+                    sub_loss = (v_pub_l + self.cfg.ppg_beta_clone * kl_clone) * weight
+                    sub_loss.backward()
+                    mb_loss_val += float(sub_loss.item())
                 torch.nn.utils.clip_grad_norm_(self.net.parameters(), self.cfg.max_grad_norm)
                 self.ppg_optimizer.step()
-                tot_loss += float(loss.item())
+                tot_loss += mb_loss_val
                 n_b += 1
         return tot_loss / max(1, n_b)
 
@@ -1017,7 +1025,19 @@ class RetaimTrainer:
         self.sp_done = int(meta.get("sp_done", 0))
         b_rms = meta.get("baseline_trunk_rms")
         self.gate.baseline_trunk_rms = float(b_rms) if b_rms is not None else None
-        return int(meta.get("update", 0))
+        start_update = int(meta.get("update", 0))
+        # Resalt env seed on resume so continued training draws fresh games immediately.
+        resume_seed = (self.cfg.seed ^ (start_update * 0x9E37_79B9)) & 0xFFFF_FFFF_FFFF_FFFF
+        self.env = _native.PyPokeBatchEnv(self.cfg.num_envs, resume_seed, self.cfg.max_turns, 1.0)
+        self.env.observe_into_ptrs(
+            self._obs_cpu.data_ptr(),
+            self._tok_cpu.data_ptr(),
+            self._mask_cpu.data_ptr(),
+            self._priv_cpu.data_ptr(),
+            self._acted_cpu.data_ptr(),
+            self._active_cpu.data_ptr(),
+        )
+        return start_update
 
     def train(self) -> list[dict[str, Any]]:
         cfg = self.cfg
@@ -1076,6 +1096,13 @@ def main() -> None:
     ap.add_argument("--preset", default="cpu-smoke", choices=["cpu-smoke", "blackwell-poke"])
     ap.add_argument("--total-updates", type=int, default=None)
     ap.add_argument("--num-envs", type=int, default=None)
+    ap.add_argument("--rollout-len", type=int, default=None)
+    ap.add_argument("--ppg-every", type=int, default=None)
+    ap.add_argument("--d-model", type=int, default=None)
+    ap.add_argument("--n-layers", type=int, default=None)
+    ap.add_argument("--save-every", type=int, default=None)
+    ap.add_argument("--eval-every", type=int, default=None)
+    ap.add_argument("--eval-games", type=int, default=None)
     ap.add_argument("--save-dir", type=str, default=None)
     ap.add_argument("--optimizer", type=str, default=None, choices=["sliced-soap", "sliced-muon", "adamw"])
     ap.add_argument("--seed", type=int, default=None)
@@ -1088,6 +1115,13 @@ def main() -> None:
     for flag, field_name in (
         ("total_updates", "total_updates"),
         ("num_envs", "num_envs"),
+        ("rollout_len", "rollout_len"),
+        ("ppg_every", "ppg_every"),
+        ("d_model", "d_model"),
+        ("n_layers", "n_layers"),
+        ("save_every", "save_every"),
+        ("eval_every", "eval_every"),
+        ("eval_games", "eval_games"),
         ("save_dir", "save_dir"),
         ("optimizer", "optimizer"),
         ("seed", "seed"),

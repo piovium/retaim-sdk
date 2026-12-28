@@ -11,13 +11,15 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use rayon::prelude::*;
+use retaim_poke_adapter::PokeDeterminizer;
 use retaim_poke_adapter::{
     Baseline, PokeEncoder, PokeKernel, PokeSpawner, PokeState, RandbatsData, pick_action,
 };
 use retaim_sdk_core::{
-    BatchEnv, GameKernel, ObserverEncoder, SimTargetInputs, SimTargetOutputs, SplitMix64,
-    StepBuffers, compute_simultaneous_gae_z_targets, hl_gauss_targets_into,
+    BatchEnv, Determinizer, GameKernel, ObserverEncoder, SimTargetInputs, SimTargetOutputs,
+    SplitMix64, StepBuffers, compute_simultaneous_gae_z_targets, hl_gauss_targets_into,
 };
+use retaim_sdk_search::{SimStep, SmMctsConfig, SmWorldSearch};
 
 #[inline]
 fn checked_mul_usize(a: usize, b: usize, name: &str) -> PyResult<usize> {
@@ -595,6 +597,479 @@ impl PyPokeVsBaselineEnv {
     }
 }
 
+struct SearchSlot {
+    eval: EvalSlot,
+    forced_learner_action: Option<usize>,
+    trees: Vec<SmWorldSearch<PokeState>>,
+    completed_sims: Vec<usize>,
+}
+
+/// Wave-batched paired-mirror evaluation harness for `NN + SM-SO-ISMCTS`
+/// against any compiled Rust `Baseline` or raw greedy `NN` (`"raw_nn"`).
+#[pyclass]
+pub struct PyPokeSmSearchEvalEnv {
+    kernel: PokeKernel,
+    encoder: PokeEncoder,
+    baseline: Option<Baseline>, // `None` means `"raw_nn"`.
+    search_worlds: usize,
+    sims_per_world: usize,
+    mcts_cfg: SmMctsConfig,
+    slots: Vec<SearchSlot>,
+    pending_evals: Vec<(usize, usize)>,
+    obs_dim: usize,
+    num_tokens: usize,
+    action_dim: usize,
+}
+
+#[pymethods]
+impl PyPokeSmSearchEvalEnv {
+    #[new]
+    #[pyo3(signature = (
+        num_games,
+        baseline,
+        search_worlds=8,
+        sims_per_world=32,
+        c_puct=1.5,
+        baseline_worlds=4,
+        baseline_iters=1000,
+        seed=42,
+        max_turns=150
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        num_games: usize,
+        baseline: &str,
+        search_worlds: usize,
+        sims_per_world: usize,
+        c_puct: f32,
+        baseline_worlds: usize,
+        baseline_iters: u32,
+        seed: u64,
+        max_turns: u16,
+    ) -> PyResult<Self> {
+        if num_games == 0 || !num_games.is_multiple_of(2) {
+            return Err(PyValueError::new_err(
+                "num_games must be positive and even for paired mirror evaluation",
+            ));
+        }
+        let baseline_opt = if baseline == "raw_nn" {
+            None
+        } else {
+            Some(parse_baseline(baseline, baseline_worlds, baseline_iters)?)
+        };
+        let sw = search_worlds.max(1);
+        let data = Arc::new(RandbatsData::load_default());
+        let kernel = PokeKernel::new(data.clone(), max_turns);
+        let encoder = PokeEncoder;
+        let layout = encoder.layout();
+        let mut scratch = vec![0.0f32; layout.action_dim];
+        let mut slots = Vec::with_capacity(num_games);
+        let pairs = num_games / 2;
+        for pair in 0..pairs {
+            let team_seed = SplitMix64::mix(seed, pair as u64);
+            let mut tr = SplitMix64::new(team_seed);
+            let t0 = data.sample_team(&mut tr);
+            let t1 = data.sample_team(&mut tr);
+            for mirror in 0..2usize {
+                let slot_idx = pair * 2 + mirror;
+                let mut eval = EvalSlot {
+                    state: PokeState::from_teams(t0.clone(), t1.clone(), max_turns),
+                    learner_seat: mirror as u8,
+                    rng: SplitMix64::mix(team_seed ^ 0xA5A5_5A5A_u64, slot_idx as u64),
+                    done: false,
+                    score: 0.0,
+                };
+                auto_advance_eval_slot(&kernel, &mut eval, &mut scratch);
+                slots.push(SearchSlot {
+                    eval,
+                    forced_learner_action: None,
+                    trees: Vec::new(),
+                    completed_sims: Vec::new(),
+                });
+            }
+        }
+        Ok(Self {
+            kernel,
+            encoder,
+            baseline: baseline_opt,
+            search_worlds: sw,
+            sims_per_world,
+            mcts_cfg: SmMctsConfig {
+                c_puct,
+                ..Default::default()
+            },
+            slots,
+            pending_evals: Vec::new(),
+            obs_dim: layout.obs_f32_dim(),
+            num_tokens: layout.num_tokens(),
+            action_dim: layout.action_dim,
+        })
+    }
+
+    pub fn num_games(&self) -> usize {
+        self.slots.len()
+    }
+
+    pub fn max_wave_rows(&self) -> PyResult<usize> {
+        let gw = checked_mul_usize(self.slots.len(), self.search_worlds, "games * worlds")?;
+        checked_mul_usize(gw, 2, "2 * games * worlds")
+    }
+
+    pub fn begin_turn(&mut self, py: Python<'_>) -> usize {
+        self.pending_evals.clear();
+        let kernel = &self.kernel;
+        let sw = self.search_worlds;
+        let act_dim = self.action_dim;
+        py.detach(|| {
+            self.slots
+                .par_iter_mut()
+                .map(|slot| {
+                    slot.trees.clear();
+                    slot.completed_sims.clear();
+                    slot.forced_learner_action = None;
+                    if slot.eval.done {
+                        return 0usize;
+                    }
+                    let mut mask = vec![0.0f32; act_dim];
+                    let n_legal =
+                        kernel.legal_mask_into(&slot.eval.state, slot.eval.learner_seat, &mut mask);
+                    if n_legal <= 1 {
+                        slot.forced_learner_action =
+                            Some(mask.iter().position(|&v| v > 0.5).unwrap_or(0));
+                        return 1usize;
+                    }
+                    let det = PokeDeterminizer;
+                    let mut particles = Vec::with_capacity(sw);
+                    det.sample_particles(
+                        kernel,
+                        &slot.eval.state,
+                        slot.eval.learner_seat,
+                        None,
+                        sw,
+                        &mut slot.eval.rng,
+                        &mut particles,
+                    );
+                    slot.trees.reserve(particles.len());
+                    slot.completed_sims.reserve(particles.len());
+                    for (wi, p) in particles.into_iter().enumerate() {
+                        let seed = SplitMix64::mix(slot.eval.rng, wi as u64);
+                        slot.trees.push(SmWorldSearch::new(p, act_dim, seed));
+                        slot.completed_sims.push(0);
+                    }
+                    1usize
+                })
+                .sum()
+        })
+    }
+
+    pub fn prepare_eval_wave_ptrs(
+        &mut self,
+        py: Python<'_>,
+        obs_ptr: usize,
+        tok_ptr: usize,
+        mask_ptr: usize,
+    ) -> PyResult<usize> {
+        if !self.pending_evals.is_empty() {
+            return Err(PyValueError::new_err(
+                "apply_eval_wave_ptrs must be called before preparing the next wave",
+            ));
+        }
+        let max_rows = self.max_wave_rows()?;
+        let obs_len = checked_mul_usize(max_rows, self.obs_dim, "wave obs")?;
+        let tok_len = checked_mul_usize(max_rows, self.num_tokens, "wave tok")?;
+        let mask_len = checked_mul_usize(max_rows, self.action_dim, "wave mask")?;
+        let (obs_addr, obs_r) = checked_byte_range::<f32>(obs_ptr, obs_len, "obs")?;
+        let (tok_addr, tok_r) = checked_byte_range::<i32>(tok_ptr, tok_len, "tok")?;
+        let (mask_addr, mask_r) = checked_byte_range::<f32>(mask_ptr, mask_len, "mask")?;
+        check_disjoint_ranges(&[("obs", obs_r), ("tok", tok_r), ("mask", mask_r)], &[])?;
+
+        let total_iters = 1usize.saturating_add(self.sims_per_world);
+        let kernel = &self.kernel;
+        let encoder = &self.encoder;
+        let mcts_cfg = self.mcts_cfg;
+        let obs_dim = self.obs_dim;
+        let tok_dim = self.num_tokens;
+        let act_dim = self.action_dim;
+
+        let mut pending = Vec::new();
+        py.detach(|| {
+            for (gi, slot) in self.slots.iter_mut().enumerate() {
+                if slot.eval.done || slot.forced_learner_action.is_some() {
+                    continue;
+                }
+                for wi in 0..slot.trees.len() {
+                    while slot.completed_sims[wi] < total_iters {
+                        match slot.trees[wi].begin_sim(kernel, &mcts_cfg) {
+                            SimStep::Terminal(_) => {
+                                slot.completed_sims[wi] += 1;
+                            }
+                            SimStep::NeedsEval => {
+                                pending.push((gi, wi));
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            let n_rows = pending.len() * 2;
+            if n_rows > 0 {
+                // SAFETY: Validated non-null, aligned, disjoint pointers covering `max_rows >= n_rows`.
+                let obs_all = unsafe {
+                    std::slice::from_raw_parts_mut(obs_addr as *mut f32, n_rows * obs_dim)
+                };
+                let tok_all = unsafe {
+                    std::slice::from_raw_parts_mut(tok_addr as *mut i32, n_rows * tok_dim)
+                };
+                let mask_all = unsafe {
+                    std::slice::from_raw_parts_mut(mask_addr as *mut f32, n_rows * act_dim)
+                };
+                let slots_ref = &self.slots;
+                pending
+                    .par_iter()
+                    .zip(obs_all.par_chunks_exact_mut(2 * obs_dim))
+                    .zip(tok_all.par_chunks_exact_mut(2 * tok_dim))
+                    .zip(mask_all.par_chunks_exact_mut(2 * act_dim))
+                    .for_each(|((((gi, wi), ob_pair), tk_pair), mk_pair)| {
+                        let leaf = slots_ref[*gi].trees[*wi]
+                            .pending_leaf_state()
+                            .expect("pending_leaf must be present");
+                        for seat in 0..2usize {
+                            encoder.encode_public(
+                                kernel,
+                                leaf,
+                                seat as u8,
+                                &mut ob_pair[seat * obs_dim..(seat + 1) * obs_dim],
+                                &mut tk_pair[seat * tok_dim..(seat + 1) * tok_dim],
+                                &mut mk_pair[seat * act_dim..(seat + 1) * act_dim],
+                            );
+                        }
+                    });
+            }
+        });
+        let n_rows = pending.len() * 2;
+        self.pending_evals = pending;
+        Ok(n_rows)
+    }
+
+    pub fn apply_eval_wave_ptrs(
+        &mut self,
+        py: Python<'_>,
+        logits_ptr: usize,
+        v_pub_ptr: usize,
+    ) -> PyResult<()> {
+        let k = self.pending_evals.len();
+        if k == 0 {
+            return Ok(());
+        }
+        let n_rows = checked_mul_usize(k, 2, "2 * pending_evals")?;
+        let logits_len = checked_mul_usize(n_rows, self.action_dim, "wave logits")?;
+        let (logits_addr, _) = checked_byte_range::<f32>(logits_ptr, logits_len, "logits")?;
+        let (v_addr, _) = checked_byte_range::<f32>(v_pub_ptr, n_rows, "v_pub")?;
+        let act_dim = self.action_dim;
+        let pending = std::mem::take(&mut self.pending_evals);
+        let kernel = &self.kernel;
+
+        py.detach(|| {
+            // SAFETY: Validated non-null, aligned read-only buffers live for this call.
+            let logits =
+                unsafe { std::slice::from_raw_parts(logits_addr as *const f32, logits_len) };
+            let v_pub = unsafe { std::slice::from_raw_parts(v_addr as *const f32, n_rows) };
+            for (idx, (gi, wi)) in pending.into_iter().enumerate() {
+                let r0 = idx * 2;
+                let r1 = r0 + 1;
+                let p0 = &logits[r0 * act_dim..(r0 + 1) * act_dim];
+                let p1 = &logits[r1 * act_dim..(r1 + 1) * act_dim];
+                let v0 = 0.5 * (v_pub[r0] - v_pub[r1]);
+                self.slots[gi].trees[wi].finish_eval(kernel, p0, p1, v0);
+                self.slots[gi].completed_sims[wi] += 1;
+            }
+        });
+        Ok(())
+    }
+
+    pub fn observe_raw_opp_ptrs(
+        &self,
+        py: Python<'_>,
+        obs_ptr: usize,
+        tok_ptr: usize,
+        mask_ptr: usize,
+        active_ptr: usize,
+    ) -> PyResult<usize> {
+        let n = self.slots.len();
+        let obs_len = checked_mul_usize(n, self.obs_dim, "obs")?;
+        let tok_len = checked_mul_usize(n, self.num_tokens, "tok")?;
+        let mask_len = checked_mul_usize(n, self.action_dim, "mask")?;
+        let (obs_addr, obs_r) = checked_byte_range::<f32>(obs_ptr, obs_len, "obs")?;
+        let (tok_addr, tok_r) = checked_byte_range::<i32>(tok_ptr, tok_len, "tok")?;
+        let (mask_addr, mask_r) = checked_byte_range::<f32>(mask_ptr, mask_len, "mask")?;
+        let (active_addr, active_r) = checked_byte_range::<f32>(active_ptr, n, "active")?;
+        check_disjoint_ranges(
+            &[
+                ("obs", obs_r),
+                ("tok", tok_r),
+                ("mask", mask_r),
+                ("active", active_r),
+            ],
+            &[],
+        )?;
+
+        let obs_dim = self.obs_dim;
+        let tok_dim = self.num_tokens;
+        let act_dim = self.action_dim;
+        let active_count = py.detach(|| {
+            // SAFETY: Validated non-null, aligned, disjoint output buffers.
+            let obs_all = unsafe { std::slice::from_raw_parts_mut(obs_addr as *mut f32, obs_len) };
+            let tok_all = unsafe { std::slice::from_raw_parts_mut(tok_addr as *mut i32, tok_len) };
+            let mask_all =
+                unsafe { std::slice::from_raw_parts_mut(mask_addr as *mut f32, mask_len) };
+            let active_all = unsafe { std::slice::from_raw_parts_mut(active_addr as *mut f32, n) };
+            self.slots
+                .par_iter()
+                .zip(obs_all.par_chunks_exact_mut(obs_dim))
+                .zip(tok_all.par_chunks_exact_mut(tok_dim))
+                .zip(mask_all.par_chunks_exact_mut(act_dim))
+                .zip(active_all.par_iter_mut())
+                .map(|((((slot, ob), tk), mk), act)| {
+                    if slot.eval.done {
+                        ob.fill(0.0);
+                        tk.fill(0);
+                        mk.fill(0.0);
+                        if !mk.is_empty() {
+                            mk[0] = 1.0;
+                        }
+                        *act = 0.0;
+                        0usize
+                    } else {
+                        let opp_seat = 1 - slot.eval.learner_seat;
+                        self.encoder.encode_public(
+                            &self.kernel,
+                            &slot.eval.state,
+                            opp_seat,
+                            ob,
+                            tk,
+                            mk,
+                        );
+                        *act = 1.0;
+                        1usize
+                    }
+                })
+                .sum()
+        });
+        Ok(active_count)
+    }
+
+    pub fn finish_turn(&mut self, py: Python<'_>, opp_actions_ptr: usize) -> PyResult<usize> {
+        if !self.pending_evals.is_empty() {
+            return Err(PyValueError::new_err(
+                "apply_eval_wave_ptrs must be called before finish_turn",
+            ));
+        }
+        let n = self.slots.len();
+        let raw_opp_addr = if self.baseline.is_none() {
+            let (addr, _) = checked_byte_range::<i64>(opp_actions_ptr, n, "opp_actions")?;
+            Some(addr)
+        } else {
+            None
+        };
+        let kernel = &self.kernel;
+        let baseline = self.baseline;
+        let act_dim = self.action_dim;
+        let max_slot = act_dim.saturating_sub(1);
+
+        let remaining = py.detach(|| {
+            // SAFETY: Validated non-null, aligned `n` int64 values when `baseline.is_none()`.
+            let raw_opp = raw_opp_addr
+                .map(|addr| unsafe { std::slice::from_raw_parts(addr as *const i64, n) });
+            self.slots
+                .par_iter_mut()
+                .enumerate()
+                .map(|(gi, slot)| {
+                    if slot.eval.done {
+                        slot.trees.clear();
+                        slot.completed_sims.clear();
+                        return 0usize;
+                    }
+                    let la = if let Some(forced) = slot.forced_learner_action.take() {
+                        forced
+                    } else {
+                        let mut mask = vec![0.0f32; act_dim];
+                        kernel.legal_mask_into(&slot.eval.state, slot.eval.learner_seat, &mut mask);
+                        let mut pooled = vec![0.0f32; act_dim];
+                        let mut wp = vec![0.0f32; act_dim];
+                        let mut q_sum = vec![0.0f32; act_dim];
+                        let mut q_cnt = vec![0u32; act_dim];
+                        for tree in &slot.trees {
+                            tree.root_visit_probs(slot.eval.learner_seat, act_dim, &mut wp);
+                            for a in 0..act_dim {
+                                pooled[a] += wp[a];
+                                let q = tree.root_edge_q(slot.eval.learner_seat, a);
+                                if q.is_finite() {
+                                    q_sum[a] += q;
+                                    q_cnt[a] += 1;
+                                }
+                            }
+                        }
+                        let mut best_a = mask.iter().position(|&v| v > 0.5).unwrap_or(0);
+                        let mut best_p = f32::NEG_INFINITY;
+                        let mut best_q = f32::NEG_INFINITY;
+                        for (a, &p) in pooled.iter().enumerate() {
+                            if mask[a] <= 0.5 {
+                                continue;
+                            }
+                            let mq = if q_cnt[a] > 0 {
+                                q_sum[a] / (q_cnt[a] as f32)
+                            } else {
+                                f32::NEG_INFINITY
+                            };
+                            if p > best_p + 1e-6 || ((p - best_p).abs() <= 1e-6 && mq > best_q) {
+                                best_p = p;
+                                best_q = mq;
+                                best_a = a;
+                            }
+                        }
+                        best_a
+                    };
+                    slot.trees.clear();
+                    slot.completed_sims.clear();
+
+                    let opp_seat = 1 - slot.eval.learner_seat;
+                    let oa = match (baseline, raw_opp) {
+                        (Some(b), _) => {
+                            pick_action(b, kernel, &slot.eval.state, opp_seat, &mut slot.eval.rng)
+                        }
+                        (None, Some(arr)) => {
+                            let v = arr[gi];
+                            if v < 0 { 0 } else { (v as usize).min(max_slot) }
+                        }
+                        (None, None) => 0,
+                    };
+                    let pair = if slot.eval.learner_seat == 0 {
+                        [la, oa]
+                    } else {
+                        [oa, la]
+                    };
+                    kernel.step_joint(&mut slot.eval.state, pair, &mut slot.eval.rng);
+                    if act_dim <= 32 {
+                        let mut scratch = [0.0f32; 32];
+                        auto_advance_eval_slot(kernel, &mut slot.eval, &mut scratch[..act_dim]);
+                    } else {
+                        let mut scratch = vec![0.0f32; act_dim];
+                        auto_advance_eval_slot(kernel, &mut slot.eval, &mut scratch);
+                    }
+                    usize::from(!slot.eval.done)
+                })
+                .sum()
+        });
+        Ok(remaining)
+    }
+
+    pub fn results(&self) -> (Vec<f32>, Vec<u16>) {
+        let scores = self.slots.iter().map(|s| s.eval.score).collect();
+        let turns = self.slots.iter().map(|s| s.eval.state.turn).collect();
+        (scores, turns)
+    }
+}
+
 /// GIL-free exact simultaneous-move R-NaD GAE + semi-MDP carry-through + unclamped `z_targets`.
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
@@ -731,6 +1206,7 @@ pub fn hl_gauss_targets_ptrs(
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyPokeBatchEnv>()?;
     m.add_class::<PyPokeVsBaselineEnv>()?;
+    m.add_class::<PyPokeSmSearchEvalEnv>()?;
     m.add_function(wrap_pyfunction!(
         compute_simultaneous_gae_z_targets_ptrs,
         m

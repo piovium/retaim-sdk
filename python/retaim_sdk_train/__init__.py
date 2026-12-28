@@ -4,6 +4,7 @@
 """Clean-room MIT simultaneous-move RL trainer package for Retaim SDK."""
 
 from .deferred_mc import DeferredMcBuffer
+from .eval_slice3 import evaluate_search_vs_baseline
 from .health_gate import HealthGateConfig, HealthGateState, preflight_ratio_probe
 from .net import PlainCoreCtxConfig, PlainCoreCtxNet, export_safetensors, load_safetensors
 from .pfsp import PfspEntry, PfspPool, SimultaneousRolloutSplit
@@ -50,6 +51,7 @@ __all__ = [
     "classify_param_for_muon",
     "compute_simultaneous_gae_z_targets",
     "compute_simultaneous_gae_z_targets_py",
+    "evaluate_search_vs_baseline",
     "evaluate_vs_baseline",
     "export_safetensors",
     "hl_gauss_targets",

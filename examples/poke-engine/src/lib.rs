@@ -369,4 +369,67 @@ mod tests {
             "slow pivot must NOT suppress faster opponent's executed move"
         );
     }
+
+    #[test]
+    fn sm_so_ismcts_is_blind_invariant_on_poke_engine() {
+        use retaim_sdk_core::ObserverEncoder;
+        use retaim_sdk_search::{EvalOutput, SearchEvaluator, SmMctsConfig, SmSoIsmcts};
+
+        struct DummyPublicEval;
+        impl SearchEvaluator<PokeKernel> for DummyPublicEval {
+            fn evaluate(&self, game: &PokeKernel, state: &PokeState) -> EvalOutput {
+                let enc = PokeEncoder;
+                let lay = enc.layout();
+                let mut ob0 = vec![0.0f32; lay.obs_f32_dim()];
+                let mut tk0 = vec![0i32; lay.num_tokens()];
+                let mut mk0 = vec![0.0f32; lay.action_dim];
+                let mut ob1 = vec![0.0f32; lay.obs_f32_dim()];
+                let mut tk1 = vec![0i32; lay.num_tokens()];
+                let mut mk1 = vec![0.0f32; lay.action_dim];
+                enc.encode_public(game, state, 0, &mut ob0, &mut tk0, &mut mk0);
+                enc.encode_public(game, state, 1, &mut ob1, &mut tk1, &mut mk1);
+                let s0: f32 = ob0.iter().sum::<f32>() * 0.001;
+                let s1: f32 = ob1.iter().sum::<f32>() * 0.001;
+                EvalOutput {
+                    p0_logits: (0..lay.action_dim).map(|i| s0 + i as f32 * 0.01).collect(),
+                    p1_logits: (0..lay.action_dim).map(|i| s1 + i as f32 * 0.01).collect(),
+                    v0: (s0 - s1).clamp(-1.0, 1.0),
+                }
+            }
+        }
+
+        let data = Arc::new(RandbatsData::load_default());
+        let kernel = PokeKernel::new(data, DEFAULT_MAX_TURNS);
+        let det = PokeDeterminizer;
+        let spawner = PokeSpawner;
+        let ev = DummyPublicEval;
+        let cfg = SmMctsConfig::default();
+
+        let mut st = spawner.spawn(&kernel, 0xABCD_1234, 0, 0);
+        let mut r = SplitMix64::new(55);
+        for _ in 0..4 {
+            if kernel.is_terminal(&st) {
+                break;
+            }
+            let a0 = pick_action(Baseline::Random, &kernel, &st, 0, &mut r.0);
+            let a1 = pick_action(Baseline::Random, &kernel, &st, 1, &mut r.0);
+            kernel.step_joint(&mut st, [a0, a1], &mut r.0);
+        }
+        for obs in [0u8, 1u8] {
+            let pert = perturb_hidden_for_test(&kernel, &st, 777 + obs as u64, obs);
+            let mut rng_a = 999u64;
+            let mut rng_b = 999u64;
+            let res_a =
+                SmSoIsmcts::search(&kernel, &det, &ev, &st, obs, None, 3, 4, &cfg, &mut rng_a);
+            let res_b =
+                SmSoIsmcts::search(&kernel, &det, &ev, &pert, obs, None, 3, 4, &cfg, &mut rng_b);
+            assert_eq!(res_a.0, res_b.0, "best_action leaked (obs={obs})");
+            assert_eq!(res_a.1, res_b.1, "pooled_probs leaked (obs={obs})");
+            assert_eq!(
+                res_a.2.to_bits(),
+                res_b.2.to_bits(),
+                "root_v leaked (obs={obs})"
+            );
+        }
+    }
 }

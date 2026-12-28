@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/retaim-sdk-core",
+    "crates/retaim-sdk-search",
     "examples/poke-engine",
 ]
 exclude = [
