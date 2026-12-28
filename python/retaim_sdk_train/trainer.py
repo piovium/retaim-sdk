@@ -80,6 +80,7 @@ class TrainConfig:
     shaping_scale_init: float = 0.0
     shaping_decay_frac: float = 0.25
     compile_mode: str = "none"
+    reset_ema_on_resume: bool = False
     ema_decay: float = 0.995
     ema_taper_end: float = 0.80
     wsd_decay_frac: float = 0.20
@@ -108,7 +109,7 @@ def preset_config(name: str, **overrides: Any) -> TrainConfig:
             preset=name,
             num_envs=512,
             rollout_len=64,
-            total_updates=1200,
+            total_updates=1600,
             pfsp_frac=0.25,
             pfsp_snapshot_every=15,
             optimizer="sliced-soap",
@@ -132,9 +133,9 @@ def preset_config(name: str, **overrides: Any) -> TrainConfig:
             ppg_epochs=1,
             ppg_lr=1e-4,
             ppg_max_steps=8,
-            ppg_micro_bsz=4096,
+            ppg_micro_bsz=8192,
             shaping_scale_init=0.15,
-            shaping_decay_frac=0.25,
+            shaping_decay_frac=0.20,
             compile_mode="default",
             d_model=256,
             n_heads=8,
@@ -219,10 +220,12 @@ def _lr_schedule_mult(update: int, total_updates: int, decay_frac: float) -> flo
 def _ema_decay_at(update: int, total_updates: int, cfg: TrainConfig) -> float:
     decay_start = int(total_updates * (1.0 - max(0.0, min(0.9, cfg.wsd_decay_frac))))
     if update <= decay_start:
-        return cfg.ema_decay
-    rem = max(1, total_updates - decay_start)
-    prog = min(1.0, float(update - decay_start) / float(rem))
-    return cfg.ema_decay + prog * (cfg.ema_taper_end - cfg.ema_decay)
+        target = cfg.ema_decay
+    else:
+        rem = max(1, total_updates - decay_start)
+        prog = min(1.0, float(update - decay_start) / float(rem))
+        target = cfg.ema_decay + prog * (cfg.ema_taper_end - cfg.ema_decay)
+    return min(target, float(update + 1) / float(update + 10))
 
 
 def _wsd_taper_value(start: float, end: float | None, update: int, total_updates: int, decay_frac: float) -> float:
@@ -418,11 +421,13 @@ class RetaimTrainer:
         self._opp_rollout_fn: Any = self.pfsp_opp_net
         self._reg_fn: Any = self.reg_net
         self._net_train_fn: Any = self.net
+        self._net_ppg_fn: Any = self.net
         if cfg.compile_mode != "none" and self.device.type == "cuda":
             self._net_rollout_fn = torch.compile(self.net, mode=cfg.compile_mode)
             self._opp_rollout_fn = torch.compile(self.pfsp_opp_net, mode=cfg.compile_mode)
             self._reg_fn = torch.compile(self.reg_net, mode=cfg.compile_mode, dynamic=True)
             self._net_train_fn = torch.compile(self.net, mode=cfg.compile_mode, dynamic=True)
+            self._net_ppg_fn = torch.compile(self.net, mode=cfg.compile_mode, dynamic=True)
 
         self.split = SimultaneousRolloutSplit(cfg.num_envs, cfg.pfsp_frac)
         self._l_idx_dev = self.split.learner_flat_idx.to(self.device)
@@ -1007,11 +1012,56 @@ class RetaimTrainer:
         nb = self.use_pin
 
         old_chunk = max(1, min(mb_sz, micro_bsz))
+        stage_on_gpu = self.device.type == "cuda" and n_tot <= 262_144
+        nb = self.use_pin
+        if stage_on_gpu:
+            obs_dtype = torch.bfloat16 if self.use_amp else torch.float32
+            p_obs_s = p_obs.to(device=self.device, dtype=obs_dtype, non_blocking=nb)
+            p_tok_s = p_tok.to(device=self.device, non_blocking=nb)
+            p_mask_s = p_mask.to(device=self.device, non_blocking=nb)
+            p_z_hl_s = p_z_hl.to(device=self.device, non_blocking=nb)
+            with torch.no_grad():
+                old_logits_list = []
+                for s in range(0, n_tot, old_chunk):
+                    with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.use_amp):
+                        o_old = self._net_ppg_fn(
+                            p_obs_s[s : s + old_chunk],
+                            p_tok_s[s : s + old_chunk],
+                            p_mask_s[s : s + old_chunk],
+                        )
+                    old_logits_list.append(o_old["logits"].detach().float())
+                old_logits_s = torch.cat(old_logits_list, dim=0)
+
+            tot_loss = 0.0
+            n_b = 0
+            for _ in range(max(1, epochs)):
+                perm = torch.randperm(n_tot, device=self.device)
+                for s in range(0, n_tot, mb_sz):
+                    b = perm[s : s + mb_sz]
+                    mb_len = int(b.numel())
+                    self.ppg_optimizer.zero_grad(set_to_none=True)
+                    mb_loss_val = 0.0
+                    for sub_s in range(0, mb_len, micro_bsz):
+                        sb = b[sub_s : sub_s + micro_bsz]
+                        weight = float(sb.numel()) / float(mb_len)
+                        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.use_amp):
+                            out = self._net_ppg_fn(p_obs_s[sb], p_tok_s[sb], p_mask_s[sb])
+                        v_pub_l = _hl_ce_loss(out["pub_hl_logits"], p_z_hl_s[sb]).mean()
+                        kl_clone = _masked_kl(old_logits_s[sb], out["logits"], p_mask_s[sb]).mean()
+                        sub_loss = (v_pub_l + self.cfg.ppg_beta_clone * kl_clone) * weight
+                        sub_loss.backward()
+                        mb_loss_val += float(sub_loss.item())
+                    torch.nn.utils.clip_grad_norm_(self.net.parameters(), self.cfg.max_grad_norm)
+                    self.ppg_optimizer.step()
+                    tot_loss += mb_loss_val
+                    n_b += 1
+            return tot_loss / max(1, n_b)
+
         with torch.no_grad():
             old_logits = []
             for s in range(0, n_tot, old_chunk):
                 with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.use_amp):
-                    o_old = self.net(
+                    o_old = self._net_ppg_fn(
                         p_obs[s : s + old_chunk].to(self.device, non_blocking=nb),
                         p_tok[s : s + old_chunk].to(self.device, non_blocking=nb),
                         p_mask[s : s + old_chunk].to(self.device, non_blocking=nb),
@@ -1039,7 +1089,7 @@ class RetaimTrainer:
                     bol = old_logits_all[sb].to(self.device, non_blocking=nb)
 
                     with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.use_amp):
-                        out = self.net(bo, bt, bm)
+                        out = self._net_ppg_fn(bo, bt, bm)
                     v_pub_l = _hl_ce_loss(out["pub_hl_logits"], bz).mean()
                     kl_clone = _masked_kl(bol, out["logits"], bm).mean()
                     sub_loss = (v_pub_l + self.cfg.ppg_beta_clone * kl_clone) * weight
@@ -1130,7 +1180,10 @@ class RetaimTrainer:
             require_critic=True,
         )
         self.net.load_state_dict(raw_m.state_dict(), strict=True)
-        self.ema_net.load_state_dict(ema_m.state_dict(), strict=True)
+        if self.cfg.reset_ema_on_resume:
+            _copy_params_inplace_(self.ema_net, self.net)
+        else:
+            self.ema_net.load_state_dict(ema_m.state_dict(), strict=True)
         self.reg_net.load_state_dict(reg_m.state_dict(), strict=True)
 
         opt_path = gen_dir / "optimizer.safetensors"
@@ -1267,6 +1320,7 @@ def main() -> None:
     ap.add_argument("--seed", type=int, default=None)
     ap.add_argument("--eval-baseline", type=str, default=None)
     ap.add_argument("--resume", type=str, default=None)
+    ap.add_argument("--reset-ema-on-resume", action="store_true")
     ap.add_argument("--gcs-prefix", type=str, default=None)
     args = ap.parse_args()
 
@@ -1309,6 +1363,8 @@ def main() -> None:
             ov[field_name] = v
     if args.no_peri_ln:
         ov["peri_ln"] = False
+    if args.reset_ema_on_resume:
+        ov["reset_ema_on_resume"] = True
     # Avoid preset `*_end` accidentally ramping an overridden start coefficient upward.
     if args.rnad_eta is not None and args.rnad_eta_end is None:
         ov["rnad_eta_end"] = None

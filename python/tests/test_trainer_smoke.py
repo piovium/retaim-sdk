@@ -14,6 +14,7 @@ from retaim_sdk_train.targets import compute_simultaneous_gae_z_targets
 from retaim_sdk_train.trainer import (
     RetaimTrainer,
     _compute_pure_mc_targets,
+    _ema_decay_at,
     _shaping_scale_at,
     evaluate_vs_baseline,
     preset_config,
@@ -181,3 +182,47 @@ def test_shaping_decay_and_pure_mc_targets_uncontaminated(tmp_path: Path) -> Non
     history = trainer.train()
     assert history[0]["shaping_scale"] == pytest.approx(0.15)
     assert history[-1]["shaping_scale"] == 0.0
+
+
+def test_ema_warmup_and_reset_ema_on_resume(tmp_path: Path) -> None:
+    cfg = preset_config("cpu-smoke", total_updates=1200, ema_decay=0.995, ema_taper_end=0.80, wsd_decay_frac=0.20)
+    assert _ema_decay_at(1, 1200, cfg) == pytest.approx(2.0 / 11.0)
+    assert _ema_decay_at(10, 1200, cfg) == pytest.approx(11.0 / 20.0)
+    assert _ema_decay_at(200, 1200, cfg) == pytest.approx(201.0 / 210.0)
+    assert _ema_decay_at(900, 1200, cfg) == pytest.approx(901.0 / 910.0)
+    assert _ema_decay_at(1200, 1200, cfg) == pytest.approx(0.80)
+
+    run_dir = tmp_path / "ema_reset_run"
+    cfg1 = preset_config(
+        "cpu-smoke",
+        num_envs=4,
+        rollout_len=8,
+        total_updates=2,
+        d_model=64,
+        n_heads=4,
+        n_layers=2,
+        save_dir=str(run_dir),
+        save_every=2,
+        eval_every=0,
+    )
+    t1 = RetaimTrainer(cfg1)
+    t1.train()
+
+    cfg2 = preset_config(
+        "cpu-smoke",
+        num_envs=4,
+        rollout_len=8,
+        total_updates=3,
+        d_model=64,
+        n_heads=4,
+        n_layers=2,
+        save_dir=str(run_dir),
+        save_every=0,
+        eval_every=0,
+        resume_from=str(run_dir / "checkpoints_gen" / "u000002"),
+        reset_ema_on_resume=True,
+    )
+    t2 = RetaimTrainer(cfg2)
+    t2.load_checkpoint(cfg2.resume_from or "")
+    for p_ema, p_raw in zip(t2.ema_net.parameters(), t2.net.parameters(), strict=True):
+        assert torch.equal(p_ema, p_raw)
