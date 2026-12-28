@@ -57,6 +57,34 @@ def hl_gauss_targets(
     return out.view(*orig_shape, num_bins).to(device=orig_device)
 
 
+def _validate_simultaneous_shapes(
+    rewards: torch.Tensor,
+    kl: torch.Tensor,
+    values: torch.Tensor,
+    dones: torch.Tensor,
+    acted_mask: torch.Tensor,
+    last_values: torch.Tensor,
+    last_returns: torch.Tensor,
+) -> tuple[int, int]:
+    if rewards.ndim != 3 or rewards.shape[2] != 2:
+        raise ValueError(f"Expected rewards shape (T, N, 2), got {tuple(rewards.shape)}")
+    t_len, n_envs, _ = rewards.shape
+    exp_3d = (t_len, n_envs, 2)
+    exp_d = (t_len, n_envs)
+    exp_last = (n_envs, 2)
+    for name, tensor, exp in (
+        ("kl", kl, exp_3d),
+        ("values", values, exp_3d),
+        ("acted_mask", acted_mask, exp_3d),
+        ("dones", dones, exp_d),
+        ("last_values", last_values, exp_last),
+        ("last_returns", last_returns, exp_last),
+    ):
+        if tuple(tensor.shape) != exp:
+            raise ValueError(f"{name} shape {tuple(tensor.shape)} != expected {exp}")
+    return int(t_len), int(n_envs)
+
+
 def compute_simultaneous_gae_z_targets_py(
     rewards: torch.Tensor,
     kl: torch.Tensor,
@@ -77,9 +105,9 @@ def compute_simultaneous_gae_z_targets_py(
       - `dones`: `[T, N]`
       - `last_values`, `last_returns`: `[N, 2]`
     """
-    t_len, n_envs, seats = rewards.shape
-    if seats != 2:
-        raise ValueError(f"Expected 2 seats, got {seats}")
+    t_len, n_envs = _validate_simultaneous_shapes(
+        rewards, kl, values, dones, acted_mask, last_values, last_returns
+    )
     r_t = rewards.detach().to(device="cpu", dtype=torch.float32)
     k_t = kl.detach().to(device="cpu", dtype=torch.float32)
     v_t = values.detach().to(device="cpu", dtype=torch.float32)
@@ -178,9 +206,9 @@ def compute_simultaneous_gae_z_targets(
     gae_lambda: float,
 ) -> dict[str, torch.Tensor]:
     """Rust FFI simultaneous R-NaD GAE + semi-MDP carry-through + unclamped `z_targets`."""
-    t_len, n_envs, seats = rewards.shape
-    if seats != 2:
-        raise ValueError(f"Expected 2 seats, got {seats}")
+    t_len, n_envs = _validate_simultaneous_shapes(
+        rewards, kl, values, dones, acted_mask, last_values, last_returns
+    )
     r_c = rewards.detach().to(device="cpu", dtype=torch.float32).contiguous()
     k_c = kl.detach().to(device="cpu", dtype=torch.float32).contiguous()
     v_c = values.detach().to(device="cpu", dtype=torch.float32).contiguous()

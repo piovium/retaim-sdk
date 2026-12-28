@@ -66,3 +66,34 @@ def test_invalid_stream_drops_pending_cleanly() -> None:
     assert s2["deferred_drained"] == 2
     assert torch.all(r2["z_mc"] == 1.0)
     assert buf.pending_steps() == 0
+
+
+def test_drain_ready_false_accumulates_until_ppg_update_without_drops() -> None:
+    buf = DeferredMcBuffer(num_streams=2)
+    total_expected: list[float] = []
+
+    for u in range(1, 5):
+        obs = torch.full((2, 2, 1), float(u * 10))
+        keep = torch.ones((2, 2))
+        done = torch.tensor([[1.0, 0.0], [0.0, 1.0]]) if u in (2, 3) else torch.zeros((2, 2))
+        term = torch.tensor([[1.0, 0.0], [0.0, -1.0]]) if u in (2, 3) else torch.zeros((2, 2))
+        is_drain = u == 4
+        in_g, ready, stats = buf.ingest_rollout({"obs": obs}, keep, done, term, drain_ready=is_drain)
+        if not is_drain:
+            assert ready is None
+            assert stats["deferred_drained"] == 0
+            g_idx = torch.nonzero(in_g > 0.5, as_tuple=False)
+            if g_idx.shape[0] > 0:
+                g_obs = torch.stack([obs[r[0], r[1]] for r in g_idx])
+                g_z = torch.full((g_idx.shape[0],), float(u), dtype=torch.float32)
+                buf.enqueue_ready({"obs": g_obs, "z_mc": g_z})
+                total_expected.extend(g_obs.squeeze(-1).tolist())
+        else:
+            assert ready is not None
+            # All earlier pending + grounded frames arrive cleanly on u=4 with zero drops.
+            assert ready["obs"].shape[0] == stats["deferred_drained"]
+            # u1(4) + u2(4) + u3(3) resolved cleanly by u3; u3[t=1,s0](1) + u4(4) remain pending.
+            assert ready["obs"].shape[0] == 11
+            assert stats["pending_steps"] == 5
+            assert len(total_expected) == 6  # grounded frames enqueued on u2(3) + u3(3)
+

@@ -89,16 +89,17 @@ class PfspPool:
         self._next_id += 1
         if update > 0 and update % self.anchor_every == 0 and len(self.anchors) < PFSP_ANCHOR_SLOTS:
             self.anchors.append(entry)
-        self.recent.append(entry)
-        if len(self.recent) > PFSP_RECENT_SLOTS:
-            overflow = self.recent.pop(0)
-            self._seen_reservoir += 1
-            if len(self.reservoir) < PFSP_RESERVOIR_SLOTS:
-                self.reservoir.append(overflow)
-            else:
-                j = self.rng.randrange(self._seen_reservoir)
-                if j < PFSP_RESERVOIR_SLOTS:
-                    self.reservoir[j] = overflow
+        else:
+            self.recent.append(entry)
+            if len(self.recent) > PFSP_RECENT_SLOTS:
+                overflow = self.recent.pop(0)
+                self._seen_reservoir += 1
+                if len(self.reservoir) < PFSP_RESERVOIR_SLOTS:
+                    self.reservoir.append(overflow)
+                else:
+                    j = self.rng.randrange(self._seen_reservoir)
+                    if j < PFSP_RESERVOIR_SLOTS:
+                        self.reservoir[j] = overflow
         return entry
 
     def sample(self) -> PfspEntry | None:
@@ -170,9 +171,11 @@ class SimultaneousRolloutSplit:
             raise ValueError("num_envs must be >= 1")
         pfsp_frac = max(0.0, min(0.5, float(pfsp_frac)))
         self.num_envs = int(num_envs)
-        self.n_pfsp = round(num_envs * pfsp_frac)
-        if num_envs == 1:
+        if num_envs < 2:
             self.n_pfsp = 0
+        else:
+            # Keep `n_pfsp` even so PFSP environments split 50/50 between seat 0 and seat 1.
+            self.n_pfsp = (round(num_envs * pfsp_frac) // 2) * 2
         self.n_sp = self.num_envs - self.n_pfsp
 
         learner_mask = torch.ones((self.num_envs, 2), dtype=torch.bool)

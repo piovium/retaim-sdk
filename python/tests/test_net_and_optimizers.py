@@ -15,6 +15,7 @@ from retaim_sdk_train.net import (
     export_safetensors,
     load_safetensors,
 )
+from retaim_sdk_train.pfsp import PfspPool, SimultaneousRolloutSplit
 from retaim_sdk_train.sliced_muon import (
     SlicedMuon,
     build_sliced_muon_param_groups,
@@ -80,7 +81,24 @@ def test_plain_core_ctx_mask_softcap_and_safetensors_roundtrip(tmp_path: Path) -
     with pytest.raises(ValueError, match="without privileged critic"):
         load_safetensors(actor_ckpt, require_critic=True)
     actor_only = load_safetensors(actor_ckpt, require_critic=False).eval()
-    assert torch.allclose(out["v_pub"], actor_only(obs, tok, mask)["v_pub"], atol=1e-6)
+    assert not actor_only.has_priv_critic
+    actor_only_2 = load_safetensors(actor_ckpt, require_critic=False).eval()
+    ao1 = actor_only(obs, tok, mask, priv)
+    ao2 = actor_only_2(obs, tok, mask, priv)
+    assert torch.allclose(out["v_pub"], ao1["v_pub"], atol=1e-6)
+    assert torch.equal(ao1["v_crit"], ao1["v_pub"])
+    assert torch.equal(ao1["v_crit"], ao2["v_crit"])
+
+    # Non-finite checkpoint tensors must fail closed.
+    nan_ckpt = tmp_path / "nan.safetensors"
+    with safe_open(str(ckpt), framework="pt", device="cpu") as f:
+        nan_tensors = {k: f.get_tensor(k) for k in f.keys()}  # noqa: SIM118
+        meta_orig = f.metadata()
+    first_key = next(iter(nan_tensors))
+    nan_tensors[first_key][0] = float("nan")
+    st_save_file(nan_tensors, str(nan_ckpt), metadata=meta_orig)
+    with pytest.raises(ValueError, match="Non-finite weights"):
+        load_safetensors(nan_ckpt)
 
     # Corrupted metadata must fail closed.
     bad_ckpt = tmp_path / "bad.safetensors"
@@ -136,3 +154,35 @@ def test_sliced_soap_and_muon_routing_step_and_roundtrip(tmp_path: Path) -> None
     opt_adam_m.step()
     for p in model.parameters():
         assert torch.isfinite(p).all()
+
+
+def test_rmsnorm_preserves_bf16_dtype() -> None:
+    cfg = _tiny_cfg()
+    model = PlainCoreCtxNet(cfg).to(dtype=torch.bfloat16).eval()
+    obs = torch.randn(2, cfg.obs_f32_dim, dtype=torch.bfloat16)
+    tok = torch.randint(0, cfg.vocab_size, (2, cfg.num_tokens), dtype=torch.int32)
+    mask = torch.ones(2, cfg.action_dim, dtype=torch.float32)
+    priv = torch.randn(2, cfg.priv_dim, dtype=torch.bfloat16)
+    out = model(obs, tok, mask, priv)
+    assert torch.isfinite(out["logits"]).all()
+    assert torch.isfinite(out["v_crit"]).all()
+
+    # Verify RMSNorm itself preserves BF16 (never upcasts q/k to FP32).
+    x_bf16 = torch.randn(2, 4, cfg.d_model, dtype=torch.bfloat16)
+    assert model.actor_norm(x_bf16).dtype == torch.bfloat16
+
+
+def test_pfsp_pool_no_duplicate_anchors_and_even_split() -> None:
+    cfg = _tiny_cfg()
+    model = PlainCoreCtxNet(cfg)
+    pool = PfspPool(seed=7, anchor_every=50)
+    for upd in range(0, 600, 50):
+        pool.add_snapshot(model, update=upd)
+    ids = [e.entry_id for e in pool.all_entries()]
+    assert len(ids) == len(set(ids)), f"Duplicate PFSP entry IDs detected: {ids}"
+
+    split = SimultaneousRolloutSplit(num_envs=6, pfsp_frac=0.25)
+    assert split.n_pfsp % 2 == 0
+    if split.n_pfsp > 0:
+        pfsp_mask = split.learner_seat_mask[split.n_sp :]
+        assert int(pfsp_mask[:, 0].sum().item()) == int(pfsp_mask[:, 1].sum().item())

@@ -368,7 +368,13 @@ fn scan_instructions_pre_apply(
                         flags.thawed[seat] = true;
                     }
                 }
-                if cs.new_status != PokemonStatus::NONE && snap.submitted_move[1 - seat].is_some() {
+                if cs.new_status == PokemonStatus::SLEEP
+                    && matches!(snap.submitted_move[seat], Some((_, Choices::REST, _, _)))
+                {
+                    flags.seat_acted_signal[seat] = true;
+                } else if cs.new_status != PokemonStatus::NONE
+                    && snap.submitted_move[1 - seat].is_some()
+                {
                     flags.seat_acted_signal[1 - seat] = true;
                 }
             }
@@ -427,7 +433,7 @@ fn scan_instructions_pre_apply(
             }
             Instruction::Boost(b) => {
                 let seat = side_ref_to_seat(b.side_ref);
-                if snap.submitted_move[seat].is_some() {
+                if b.amount > 0 && snap.submitted_move[seat].is_some() {
                     flags.seat_acted_signal[seat] = true;
                 }
             }

@@ -20,25 +20,19 @@ use retaim_sdk_core::{
 };
 
 #[inline]
-fn check_ptr_mut<T>(ptr: usize, len: usize, name: &str) -> PyResult<*mut T> {
-    if len == 0 {
-        return Ok(std::ptr::NonNull::<T>::dangling().as_ptr());
-    }
-    if ptr == 0 {
-        return Err(PyValueError::new_err(format!("{name} pointer is null")));
-    }
-    if !ptr.is_multiple_of(std::mem::align_of::<T>()) {
-        return Err(PyValueError::new_err(format!(
-            "{name} pointer is misaligned"
-        )));
-    }
-    Ok(ptr as *mut T)
+fn checked_mul_usize(a: usize, b: usize, name: &str) -> PyResult<usize> {
+    a.checked_mul(b)
+        .ok_or_else(|| PyValueError::new_err(format!("{name} size overflows usize")))
 }
 
 #[inline]
-fn check_ptr_const<T>(ptr: usize, len: usize, name: &str) -> PyResult<*const T> {
+fn checked_byte_range<T>(
+    ptr: usize,
+    len: usize,
+    name: &str,
+) -> PyResult<(usize, Option<(usize, usize)>)> {
     if len == 0 {
-        return Ok(std::ptr::NonNull::<T>::dangling().as_ptr());
+        return Ok((std::ptr::NonNull::<T>::dangling().as_ptr() as usize, None));
     }
     if ptr == 0 {
         return Err(PyValueError::new_err(format!("{name} pointer is null")));
@@ -48,60 +42,98 @@ fn check_ptr_const<T>(ptr: usize, len: usize, name: &str) -> PyResult<*const T> 
             "{name} pointer is misaligned"
         )));
     }
-    Ok(ptr as *const T)
+    let bytes = checked_mul_usize(len, std::mem::size_of::<T>(), name)?;
+    let end = ptr
+        .checked_add(bytes)
+        .ok_or_else(|| PyValueError::new_err(format!("{name} buffer range overflows usize")))?;
+    Ok((ptr, Some((ptr, end))))
 }
 
+#[inline]
+fn ranges_overlap(a: (usize, usize), b: (usize, usize)) -> bool {
+    a.0 < b.1 && b.0 < a.1
+}
+
+fn check_disjoint_ranges(
+    mut_ranges: &[(&str, Option<(usize, usize)>)],
+    ro_ranges: &[(&str, Option<(usize, usize)>)],
+) -> PyResult<()> {
+    for (i, (na, ra)) in mut_ranges.iter().enumerate() {
+        let Some(a) = *ra else { continue };
+        for (nb, rb) in &mut_ranges[i + 1..] {
+            if let Some(b) = *rb
+                && ranges_overlap(a, b)
+            {
+                return Err(PyValueError::new_err(format!(
+                    "overlapping mutable buffers: {na} and {nb}"
+                )));
+            }
+        }
+        for (nb, rb) in ro_ranges {
+            if let Some(b) = *rb
+                && ranges_overlap(a, b)
+            {
+                return Err(PyValueError::new_err(format!(
+                    "mutable buffer {na} overlaps read-only buffer {nb}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 #[inline]
 fn copy_obs_buffers(
     buf: &StepBuffers,
-    obs_ptr: usize,
-    tok_ptr: usize,
-    mask_ptr: usize,
-    priv_ptr: usize,
-    acted_ptr: usize,
-    active_ptr: usize,
+    obs_addr: usize,
+    tok_addr: usize,
+    mask_addr: usize,
+    priv_addr: usize,
+    acted_addr: usize,
+    active_addr: usize,
 ) {
-    // SAFETY: Caller verified non-null, aligned pointers for all non-zero slices and owns the backing memory.
+    // SAFETY: Caller verified non-null, aligned, disjoint pointers for all non-zero slices.
     unsafe {
         if !buf.obs_f32.is_empty() {
             std::ptr::copy_nonoverlapping(
                 buf.obs_f32.as_ptr(),
-                obs_ptr as *mut f32,
+                obs_addr as *mut f32,
                 buf.obs_f32.len(),
             );
         }
         if !buf.token_ids.is_empty() {
             std::ptr::copy_nonoverlapping(
                 buf.token_ids.as_ptr(),
-                tok_ptr as *mut i32,
+                tok_addr as *mut i32,
                 buf.token_ids.len(),
             );
         }
         if !buf.action_mask.is_empty() {
             std::ptr::copy_nonoverlapping(
                 buf.action_mask.as_ptr(),
-                mask_ptr as *mut f32,
+                mask_addr as *mut f32,
                 buf.action_mask.len(),
             );
         }
         if !buf.priv_f32.is_empty() {
             std::ptr::copy_nonoverlapping(
                 buf.priv_f32.as_ptr(),
-                priv_ptr as *mut f32,
+                priv_addr as *mut f32,
                 buf.priv_f32.len(),
             );
         }
         if !buf.acted_mask.is_empty() {
             std::ptr::copy_nonoverlapping(
                 buf.acted_mask.as_ptr(),
-                acted_ptr as *mut f32,
+                acted_addr as *mut f32,
                 buf.acted_mask.len(),
             );
         }
         if !buf.active_mask.is_empty() {
             std::ptr::copy_nonoverlapping(
                 buf.active_mask.as_ptr(),
-                active_ptr as *mut f32,
+                active_addr as *mut f32,
                 buf.active_mask.len(),
             );
         }
@@ -124,12 +156,13 @@ impl PyPokeBatchEnv {
         if num_envs == 0 {
             return Err(PyValueError::new_err("num_envs must be >= 1"));
         }
+        let n_act = checked_mul_usize(2, num_envs, "action_scratch")?;
         let data = Arc::new(RandbatsData::load_default());
         let kernel = PokeKernel::new(data, max_turns);
         let env = BatchEnv::new(kernel, PokeSpawner, PokeEncoder, num_envs, seed)
             .with_shaping_gamma(shaping_gamma);
         let buf = StepBuffers::allocate(num_envs, &env.encoder);
-        let action_scratch = vec![0usize; 2 * num_envs];
+        let action_scratch = vec![0usize; n_act];
         Ok(Self {
             env,
             buf,
@@ -168,17 +201,40 @@ impl PyPokeBatchEnv {
         acted_ptr: usize,
         active_ptr: usize,
     ) -> PyResult<()> {
-        let _ = check_ptr_mut::<f32>(obs_ptr, self.buf.obs_f32.len(), "obs")?;
-        let _ = check_ptr_mut::<i32>(tok_ptr, self.buf.token_ids.len(), "tok")?;
-        let _ = check_ptr_mut::<f32>(mask_ptr, self.buf.action_mask.len(), "mask")?;
-        let _ = check_ptr_mut::<f32>(priv_ptr, self.buf.priv_f32.len(), "priv")?;
-        let _ = check_ptr_mut::<f32>(acted_ptr, self.buf.acted_mask.len(), "acted")?;
-        let _ = check_ptr_mut::<f32>(active_ptr, self.buf.active_mask.len(), "active")?;
+        let (obs_addr, obs_r) = checked_byte_range::<f32>(obs_ptr, self.buf.obs_f32.len(), "obs")?;
+        let (tok_addr, tok_r) =
+            checked_byte_range::<i32>(tok_ptr, self.buf.token_ids.len(), "tok")?;
+        let (mask_addr, mask_r) =
+            checked_byte_range::<f32>(mask_ptr, self.buf.action_mask.len(), "mask")?;
+        let (priv_addr, priv_r) =
+            checked_byte_range::<f32>(priv_ptr, self.buf.priv_f32.len(), "priv")?;
+        let (acted_addr, acted_r) =
+            checked_byte_range::<f32>(acted_ptr, self.buf.acted_mask.len(), "acted")?;
+        let (active_addr, active_r) =
+            checked_byte_range::<f32>(active_ptr, self.buf.active_mask.len(), "active")?;
+
+        check_disjoint_ranges(
+            &[
+                ("obs", obs_r),
+                ("tok", tok_r),
+                ("mask", mask_r),
+                ("priv", priv_r),
+                ("acted", acted_r),
+                ("active", active_r),
+            ],
+            &[],
+        )?;
 
         py.detach(|| {
             self.env.observe_into(&mut self.buf);
             copy_obs_buffers(
-                &self.buf, obs_ptr, tok_ptr, mask_ptr, priv_ptr, acted_ptr, active_ptr,
+                &self.buf,
+                obs_addr,
+                tok_addr,
+                mask_addr,
+                priv_addr,
+                acted_addr,
+                active_addr,
             );
         });
         Ok(())
@@ -201,22 +257,47 @@ impl PyPokeBatchEnv {
         term_vals_ptr: usize,
     ) -> PyResult<()> {
         let n_act = self.action_scratch.len();
-        let a_ptr = check_ptr_const::<i64>(actions_ptr, n_act, "actions")?;
-        let _ = check_ptr_mut::<f32>(obs_ptr, self.buf.obs_f32.len(), "obs")?;
-        let _ = check_ptr_mut::<i32>(tok_ptr, self.buf.token_ids.len(), "tok")?;
-        let _ = check_ptr_mut::<f32>(mask_ptr, self.buf.action_mask.len(), "mask")?;
-        let _ = check_ptr_mut::<f32>(priv_ptr, self.buf.priv_f32.len(), "priv")?;
-        let _ = check_ptr_mut::<f32>(acted_ptr, self.buf.acted_mask.len(), "acted")?;
-        let _ = check_ptr_mut::<f32>(active_ptr, self.buf.active_mask.len(), "active")?;
-        let _ = check_ptr_mut::<f32>(rewards_ptr, self.buf.rewards.len(), "rewards")?;
-        let _ = check_ptr_mut::<f32>(dones_ptr, self.buf.dones.len(), "dones")?;
-        let _ = check_ptr_mut::<f32>(truncated_ptr, self.buf.truncated.len(), "truncated")?;
-        let _ = check_ptr_mut::<f32>(term_vals_ptr, self.buf.terminal_values.len(), "term_vals")?;
+        let (a_addr, a_r) = checked_byte_range::<i64>(actions_ptr, n_act, "actions")?;
+        let (obs_addr, obs_r) = checked_byte_range::<f32>(obs_ptr, self.buf.obs_f32.len(), "obs")?;
+        let (tok_addr, tok_r) =
+            checked_byte_range::<i32>(tok_ptr, self.buf.token_ids.len(), "tok")?;
+        let (mask_addr, mask_r) =
+            checked_byte_range::<f32>(mask_ptr, self.buf.action_mask.len(), "mask")?;
+        let (priv_addr, priv_r) =
+            checked_byte_range::<f32>(priv_ptr, self.buf.priv_f32.len(), "priv")?;
+        let (acted_addr, acted_r) =
+            checked_byte_range::<f32>(acted_ptr, self.buf.acted_mask.len(), "acted")?;
+        let (active_addr, active_r) =
+            checked_byte_range::<f32>(active_ptr, self.buf.active_mask.len(), "active")?;
+        let (rew_addr, rew_r) =
+            checked_byte_range::<f32>(rewards_ptr, self.buf.rewards.len(), "rewards")?;
+        let (done_addr, done_r) =
+            checked_byte_range::<f32>(dones_ptr, self.buf.dones.len(), "dones")?;
+        let (trunc_addr, trunc_r) =
+            checked_byte_range::<f32>(truncated_ptr, self.buf.truncated.len(), "truncated")?;
+        let (term_addr, term_r) =
+            checked_byte_range::<f32>(term_vals_ptr, self.buf.terminal_values.len(), "term_vals")?;
+
+        check_disjoint_ranges(
+            &[
+                ("obs", obs_r),
+                ("tok", tok_r),
+                ("mask", mask_r),
+                ("priv", priv_r),
+                ("acted", acted_r),
+                ("active", active_r),
+                ("rewards", rew_r),
+                ("dones", done_r),
+                ("truncated", trunc_r),
+                ("term_vals", term_r),
+            ],
+            &[("actions", a_r)],
+        )?;
+
         let max_slot = self.buf.action_dim.saturating_sub(1);
-        let a_addr = a_ptr as usize;
 
         py.detach(|| {
-            // SAFETY: Caller guarantees contiguous `n_act` int64 values remain alive for this call.
+            // SAFETY: Caller guarantees contiguous `n_act` int64 values remain alive and disjoint.
             let act_in = unsafe { std::slice::from_raw_parts(a_addr as *const i64, n_act) };
             for (dst, &src) in self.action_scratch.iter_mut().zip(act_in.iter()) {
                 *dst = if src < 0 {
@@ -227,28 +308,34 @@ impl PyPokeBatchEnv {
             }
             self.env.step_into(&self.action_scratch, &mut self.buf);
             copy_obs_buffers(
-                &self.buf, obs_ptr, tok_ptr, mask_ptr, priv_ptr, acted_ptr, active_ptr,
+                &self.buf,
+                obs_addr,
+                tok_addr,
+                mask_addr,
+                priv_addr,
+                acted_addr,
+                active_addr,
             );
-            // SAFETY: Verified non-null, aligned output buffers of matching length.
+            // SAFETY: Verified non-null, aligned, disjoint output buffers of matching length.
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     self.buf.rewards.as_ptr(),
-                    rewards_ptr as *mut f32,
+                    rew_addr as *mut f32,
                     self.buf.rewards.len(),
                 );
                 std::ptr::copy_nonoverlapping(
                     self.buf.dones.as_ptr(),
-                    dones_ptr as *mut f32,
+                    done_addr as *mut f32,
                     self.buf.dones.len(),
                 );
                 std::ptr::copy_nonoverlapping(
                     self.buf.truncated.as_ptr(),
-                    truncated_ptr as *mut f32,
+                    trunc_addr as *mut f32,
                     self.buf.truncated.len(),
                 );
                 std::ptr::copy_nonoverlapping(
                     self.buf.terminal_values.as_ptr(),
-                    term_vals_ptr as *mut f32,
+                    term_addr as *mut f32,
                     self.buf.terminal_values.len(),
                 );
             }
@@ -392,24 +479,35 @@ impl PyPokeVsBaselineEnv {
         active_ptr: usize,
     ) -> PyResult<usize> {
         let n = self.slots.len();
-        let _ = check_ptr_mut::<f32>(obs_ptr, n * self.obs_dim, "obs")?;
-        let _ = check_ptr_mut::<i32>(tok_ptr, n * self.num_tokens, "tok")?;
-        let _ = check_ptr_mut::<f32>(mask_ptr, n * self.action_dim, "mask")?;
-        let _ = check_ptr_mut::<f32>(active_ptr, n, "active")?;
+        let obs_len = checked_mul_usize(n, self.obs_dim, "obs")?;
+        let tok_len = checked_mul_usize(n, self.num_tokens, "tok")?;
+        let mask_len = checked_mul_usize(n, self.action_dim, "mask")?;
+        let (obs_addr, obs_r) = checked_byte_range::<f32>(obs_ptr, obs_len, "obs")?;
+        let (tok_addr, tok_r) = checked_byte_range::<i32>(tok_ptr, tok_len, "tok")?;
+        let (mask_addr, mask_r) = checked_byte_range::<f32>(mask_ptr, mask_len, "mask")?;
+        let (active_addr, active_r) = checked_byte_range::<f32>(active_ptr, n, "active")?;
+
+        check_disjoint_ranges(
+            &[
+                ("obs", obs_r),
+                ("tok", tok_r),
+                ("mask", mask_r),
+                ("active", active_r),
+            ],
+            &[],
+        )?;
 
         let obs_dim = self.obs_dim;
         let tok_dim = self.num_tokens;
         let act_dim = self.action_dim;
 
         let active_count = py.detach(|| {
-            // SAFETY: Pointers validated for length and alignment above; disjoint per-slot writes.
-            let obs_all =
-                unsafe { std::slice::from_raw_parts_mut(obs_ptr as *mut f32, n * obs_dim) };
-            let tok_all =
-                unsafe { std::slice::from_raw_parts_mut(tok_ptr as *mut i32, n * tok_dim) };
+            // SAFETY: Pointers validated using `checked_byte_range` (returns dangling for len==0) and disjoint.
+            let obs_all = unsafe { std::slice::from_raw_parts_mut(obs_addr as *mut f32, obs_len) };
+            let tok_all = unsafe { std::slice::from_raw_parts_mut(tok_addr as *mut i32, tok_len) };
             let mask_all =
-                unsafe { std::slice::from_raw_parts_mut(mask_ptr as *mut f32, n * act_dim) };
-            let active_all = unsafe { std::slice::from_raw_parts_mut(active_ptr as *mut f32, n) };
+                unsafe { std::slice::from_raw_parts_mut(mask_addr as *mut f32, mask_len) };
+            let active_all = unsafe { std::slice::from_raw_parts_mut(active_addr as *mut f32, n) };
 
             self.slots
                 .par_iter()
@@ -422,7 +520,9 @@ impl PyPokeVsBaselineEnv {
                         ob.fill(0.0);
                         tk.fill(0);
                         mk.fill(0.0);
-                        mk[0] = 1.0;
+                        if !mk.is_empty() {
+                            mk[0] = 1.0;
+                        }
                         *act = 0.0;
                         0usize
                     } else {
@@ -445,8 +545,7 @@ impl PyPokeVsBaselineEnv {
 
     pub fn step_learner_ptrs(&mut self, py: Python<'_>, actions_ptr: usize) -> PyResult<usize> {
         let n = self.slots.len();
-        let a_ptr = check_ptr_const::<i64>(actions_ptr, n, "actions")?;
-        let a_addr = a_ptr as usize;
+        let (a_addr, _) = checked_byte_range::<i64>(actions_ptr, n, "actions")?;
         let max_slot = self.action_dim.saturating_sub(1);
         let kernel = &self.kernel;
         let baseline = self.baseline;
@@ -475,13 +574,13 @@ impl PyPokeVsBaselineEnv {
                         [oa, la]
                     };
                     kernel.step_joint(&mut slot.state, pair, &mut slot.rng);
-                    let mut scratch = [0.0f32; 32];
-                    let buf = if act_dim <= 32 {
-                        &mut scratch[..act_dim]
+                    if act_dim <= 32 {
+                        let mut scratch = [0.0f32; 32];
+                        auto_advance_eval_slot(kernel, slot, &mut scratch[..act_dim]);
                     } else {
-                        &mut scratch[..]
-                    };
-                    auto_advance_eval_slot(kernel, slot, buf);
+                        let mut scratch = vec![0.0f32; act_dim];
+                        auto_advance_eval_slot(kernel, slot, &mut scratch);
+                    }
                     usize::from(!slot.done)
                 })
                 .sum()
@@ -520,54 +619,73 @@ pub fn compute_simultaneous_gae_z_targets_ptrs(
     policy_mask_ptr: usize,
     value_mask_ptr: usize,
 ) -> PyResult<()> {
-    let total = t_len * num_envs * 2;
-    let tn = t_len * num_envs;
-    let n2 = num_envs * 2;
-    let _ = check_ptr_const::<f32>(rewards_ptr, total, "rewards")?;
-    let _ = check_ptr_const::<f32>(kl_ptr, total, "kl")?;
-    let _ = check_ptr_const::<f32>(values_ptr, total, "values")?;
-    let _ = check_ptr_const::<f32>(dones_ptr, tn, "dones")?;
-    let _ = check_ptr_const::<f32>(acted_mask_ptr, total, "acted_mask")?;
-    let _ = check_ptr_const::<f32>(last_values_ptr, n2, "last_values")?;
-    let _ = check_ptr_const::<f32>(last_returns_ptr, n2, "last_returns")?;
-    let _ = check_ptr_mut::<f32>(shaped_rewards_ptr, total, "shaped_rewards")?;
-    let _ = check_ptr_mut::<f32>(advantages_ptr, total, "advantages")?;
-    let _ = check_ptr_mut::<f32>(returns_ptr, total, "returns")?;
-    let _ = check_ptr_mut::<f32>(z_targets_ptr, total, "z_targets")?;
-    let _ = check_ptr_mut::<f32>(policy_mask_ptr, total, "policy_mask")?;
-    let _ = check_ptr_mut::<f32>(value_mask_ptr, total, "value_mask")?;
+    let tn = checked_mul_usize(t_len, num_envs, "t_len * num_envs")?;
+    let total = checked_mul_usize(tn, 2, "t_len * num_envs * 2")?;
+    let n2 = checked_mul_usize(num_envs, 2, "num_envs * 2")?;
+
+    let (rew_addr, rew_r) = checked_byte_range::<f32>(rewards_ptr, total, "rewards")?;
+    let (kl_addr, kl_r) = checked_byte_range::<f32>(kl_ptr, total, "kl")?;
+    let (val_addr, val_r) = checked_byte_range::<f32>(values_ptr, total, "values")?;
+    let (done_addr, done_r) = checked_byte_range::<f32>(dones_ptr, tn, "dones")?;
+    let (act_addr, act_r) = checked_byte_range::<f32>(acted_mask_ptr, total, "acted_mask")?;
+    let (lv_addr, lv_r) = checked_byte_range::<f32>(last_values_ptr, n2, "last_values")?;
+    let (lr_addr, lr_r) = checked_byte_range::<f32>(last_returns_ptr, n2, "last_returns")?;
+
+    let (sr_addr, sr_r) = checked_byte_range::<f32>(shaped_rewards_ptr, total, "shaped_rewards")?;
+    let (adv_addr, adv_r) = checked_byte_range::<f32>(advantages_ptr, total, "advantages")?;
+    let (ret_addr, ret_r) = checked_byte_range::<f32>(returns_ptr, total, "returns")?;
+    let (zt_addr, zt_r) = checked_byte_range::<f32>(z_targets_ptr, total, "z_targets")?;
+    let (pm_addr, pm_r) = checked_byte_range::<f32>(policy_mask_ptr, total, "policy_mask")?;
+    let (vm_addr, vm_r) = checked_byte_range::<f32>(value_mask_ptr, total, "value_mask")?;
+
+    check_disjoint_ranges(
+        &[
+            ("shaped_rewards", sr_r),
+            ("advantages", adv_r),
+            ("returns", ret_r),
+            ("z_targets", zt_r),
+            ("policy_mask", pm_r),
+            ("value_mask", vm_r),
+        ],
+        &[
+            ("rewards", rew_r),
+            ("kl", kl_r),
+            ("values", val_r),
+            ("dones", done_r),
+            ("acted_mask", act_r),
+            ("last_values", lv_r),
+            ("last_returns", lr_r),
+        ],
+    )?;
 
     if total == 0 {
         return Ok(());
     }
 
     py.detach(|| {
-        // SAFETY: All pointers checked non-null and aligned for exact element counts.
+        // SAFETY: All pointers checked non-null, aligned, non-overflowing, and pairwise disjoint.
         unsafe {
             let inp = SimTargetInputs {
                 t_len,
                 num_envs,
-                rewards: std::slice::from_raw_parts(rewards_ptr as *const f32, total),
-                kl: std::slice::from_raw_parts(kl_ptr as *const f32, total),
-                values: std::slice::from_raw_parts(values_ptr as *const f32, total),
-                dones: std::slice::from_raw_parts(dones_ptr as *const f32, tn),
-                acted_mask: std::slice::from_raw_parts(acted_mask_ptr as *const f32, total),
-                last_values: std::slice::from_raw_parts(last_values_ptr as *const f32, n2),
-                last_returns: std::slice::from_raw_parts(last_returns_ptr as *const f32, n2),
+                rewards: std::slice::from_raw_parts(rew_addr as *const f32, total),
+                kl: std::slice::from_raw_parts(kl_addr as *const f32, total),
+                values: std::slice::from_raw_parts(val_addr as *const f32, total),
+                dones: std::slice::from_raw_parts(done_addr as *const f32, tn),
+                acted_mask: std::slice::from_raw_parts(act_addr as *const f32, total),
+                last_values: std::slice::from_raw_parts(lv_addr as *const f32, n2),
+                last_returns: std::slice::from_raw_parts(lr_addr as *const f32, n2),
                 rnad_eta,
                 gamma,
                 gae_lambda,
             };
             let mut out = SimTargetOutputs {
-                shaped_rewards: std::slice::from_raw_parts_mut(
-                    shaped_rewards_ptr as *mut f32,
-                    total,
-                ),
-                advantages: std::slice::from_raw_parts_mut(advantages_ptr as *mut f32, total),
-                returns: std::slice::from_raw_parts_mut(returns_ptr as *mut f32, total),
-                z_targets: std::slice::from_raw_parts_mut(z_targets_ptr as *mut f32, total),
-                policy_mask: std::slice::from_raw_parts_mut(policy_mask_ptr as *mut f32, total),
-                value_mask: std::slice::from_raw_parts_mut(value_mask_ptr as *mut f32, total),
+                shaped_rewards: std::slice::from_raw_parts_mut(sr_addr as *mut f32, total),
+                advantages: std::slice::from_raw_parts_mut(adv_addr as *mut f32, total),
+                returns: std::slice::from_raw_parts_mut(ret_addr as *mut f32, total),
+                z_targets: std::slice::from_raw_parts_mut(zt_addr as *mut f32, total),
+                policy_mask: std::slice::from_raw_parts_mut(pm_addr as *mut f32, total),
+                value_mask: std::slice::from_raw_parts_mut(vm_addr as *mut f32, total),
             };
             compute_simultaneous_gae_z_targets(&inp, &mut out);
         }
@@ -588,16 +706,18 @@ pub fn hl_gauss_targets_ptrs(
     if num_bins < 2 {
         return Err(PyValueError::new_err("num_bins must be >= 2"));
     }
-    let _ = check_ptr_const::<f32>(targets_ptr, count, "targets")?;
-    let _ = check_ptr_mut::<f32>(out_ptr, count * num_bins, "out")?;
+    let out_len = checked_mul_usize(count, num_bins, "count * num_bins")?;
+    let (src_addr, src_r) = checked_byte_range::<f32>(targets_ptr, count, "targets")?;
+    let (dst_addr, dst_r) = checked_byte_range::<f32>(out_ptr, out_len, "out")?;
+    check_disjoint_ranges(&[("out", dst_r)], &[("targets", src_r)])?;
     if count == 0 {
         return Ok(());
     }
 
     py.detach(|| {
-        // SAFETY: Pointers checked non-null, aligned, and disjoint for `count` and `count * num_bins`.
-        let src = unsafe { std::slice::from_raw_parts(targets_ptr as *const f32, count) };
-        let dst = unsafe { std::slice::from_raw_parts_mut(out_ptr as *mut f32, count * num_bins) };
+        // SAFETY: Pointers checked non-null, aligned, non-overflowing, and disjoint.
+        let src = unsafe { std::slice::from_raw_parts(src_addr as *const f32, count) };
+        let dst = unsafe { std::slice::from_raw_parts_mut(dst_addr as *mut f32, out_len) };
         dst.par_chunks_exact_mut(num_bins)
             .zip(src.par_iter())
             .for_each(|(row, &val)| {

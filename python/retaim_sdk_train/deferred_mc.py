@@ -52,6 +52,21 @@ class DeferredMcBuffer:
             dropped = self._pending[stream_idx].pop(0)
             self._pending_lens[stream_idx] -= int(dropped[first_key].shape[0])
 
+    def enqueue_ready(self, batch: dict[str, torch.Tensor]) -> int:
+        """Append an already-grounded CPU batch (must include `'z_mc'`) into the ready queue."""
+        if "z_mc" not in batch:
+            raise ValueError("enqueue_ready batch must contain 'z_mc'")
+        n_rows = int(batch["z_mc"].shape[0])
+        if n_rows <= 0:
+            return 0
+        cpu_batch = {k: v.detach().to(device="cpu").contiguous().clone() for k, v in batch.items()}
+        self._ready.append(cpu_batch)
+        self._ready_steps += n_rows
+        while self._ready_steps > self.max_ready_cap and self._ready:
+            dropped = self._ready.popleft()
+            self._ready_steps -= int(dropped["z_mc"].shape[0])
+        return n_rows
+
     def ingest_rollout(
         self,
         payload: dict[str, torch.Tensor],
@@ -59,6 +74,8 @@ class DeferredMcBuffer:
         done: torch.Tensor,
         terminal_values: torch.Tensor,
         valid_stream_mask: torch.Tensor | None = None,
+        *,
+        drain_ready: bool = True,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor] | None, dict[str, int]]:
         """Process one `[T, S, ...]` CPU rollout across `S` simultaneous `(env, seat)` streams.
 
@@ -140,7 +157,7 @@ class DeferredMcBuffer:
 
         ready_batch: dict[str, torch.Tensor] | None = None
         deferred_drained = 0
-        if self._ready:
+        if drain_ready and self._ready:
             all_keys = (*keys, "z_mc")
             chunks = list(self._ready)
             self._ready.clear()

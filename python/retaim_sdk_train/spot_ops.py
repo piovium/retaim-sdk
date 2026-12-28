@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import signal
+import socket
 import subprocess
 import threading
 import time
@@ -70,20 +72,24 @@ class SpotPreemptionWatcher:
         self._preempt_event.set()
 
     def _poll_loop(self) -> None:
-        consec_failures = 0
+        dns_failures = 0
         while not self._stop_event.is_set() and not self._preempt_event.is_set():
             try:
                 req = urllib.request.Request(GCP_PREEMPT_URL, headers={"Metadata-Flavor": "Google"})
                 with urllib.request.urlopen(req, timeout=0.5) as resp:
                     body = resp.read().decode("utf-8", errors="ignore").strip().upper()
-                consec_failures = 0
+                dns_failures = 0
                 if body == "TRUE":
                     self._trigger("gcp_metadata:preempted")
                     return
-            except (urllib.error.URLError, TimeoutError, OSError):
-                consec_failures += 1
-                if consec_failures >= 2:
-                    return
+            except urllib.error.URLError as exc:
+                if isinstance(exc.reason, socket.gaierror):
+                    dns_failures += 1
+                    if dns_failures >= 2:
+                        return
+            except (TimeoutError, OSError):
+                # Transient timeout / contention on a busy Spot VM: keep polling.
+                pass
             self._stop_event.wait(self._poll_interval_s)
 
     def should_stop(self) -> bool:
@@ -254,9 +260,7 @@ class AsyncGenerationCheckpointer:
                 key=lambda p: p.name,
             )
             for old_dir in existing[: -self._keep_generations]:
-                for child in old_dir.iterdir():
-                    child.unlink(missing_ok=True)
-                old_dir.rmdir()
+                shutil.rmtree(old_dir, ignore_errors=True)
             if self._gcs_prefix:
                 subprocess.run(
                     ["gcloud", "storage", "cp", "-r", str(gen_dir), f"{self._gcs_prefix}/"],

@@ -156,8 +156,9 @@ def preflight_ratio_probe(
     """Run two identical forward passes on `batch` verifying determinism before training."""
     was_training = model.training
     model.eval()
+    use_amp = bool(is_amp and batch["obs_f32"].device.type == "cuda")
     try:
-        with torch.no_grad():
+        with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
             o1 = model(batch["obs_f32"], batch["token_ids"], batch["action_mask"], batch.get("priv_f32"))
             o2 = model(batch["obs_f32"], batch["token_ids"], batch["action_mask"], batch.get("priv_f32"))
         lp1 = torch.log_softmax(o1["logits"].float(), dim=-1)

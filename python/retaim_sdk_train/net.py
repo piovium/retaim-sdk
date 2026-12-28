@@ -1,7 +1,7 @@
 # Copyright (C) 2026 Piovium Labs
 # SPDX-License-Identifier: MIT
 
-"""Clean-room MIT `PlainCoreCtxNet` (Arm B locked architecture).
+"""Clean-room MIT `PlainCoreCtxNet` (Core-K / Ctx-M Transformer).
 
 Architecture:
 - Public inputs: `obs_f32 [B, global_dim + (core + ctx) * token_feat_dim]`,
@@ -12,8 +12,8 @@ Architecture:
   2. Self-Attention (`core`, fused `qkv`, optional QK-RMSNorm).
   3. `ReLU^2` FFN (`ffn_mult = 2` default).
 - Heads:
-  - Radial Soft Cap (`cap * tanh(raw / cap)`) masked policy head.
-  - Public HL-Gauss distributional value head (`pub_value_hl`, safe for inference/search).
+  - Elementwise logit soft-cap (`cap * tanh(raw / cap)`) masked policy head.
+  - Public HL-Gauss distributional value head (`value_hl`, safe for inference/search).
   - Privileged IAAC HL-Gauss critic head (`critic_hl`, training-only).
 """
 
@@ -46,7 +46,7 @@ class RMSNorm(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x_f = x.float()
         rms = torch.rsqrt(x_f.pow(2).mean(dim=-1, keepdim=True) + self.eps)
-        return (x_f * rms).to(dtype=x.dtype) * self.weight
+        return (x_f * rms * self.weight.float()).to(dtype=x.dtype)
 
 
 @dataclass
@@ -66,6 +66,30 @@ class PlainCoreCtxConfig:
     hl_sigma_ratio: float = 0.75
     radial_soft_cap: float = 30.0
     qk_norm: bool = True
+
+    def __post_init__(self) -> None:
+        if self.global_dim < 1:
+            raise ValueError(f"global_dim must be >= 1, got {self.global_dim}")
+        if self.core_tokens < 1:
+            raise ValueError(f"core_tokens must be >= 1, got {self.core_tokens}")
+        if self.ctx_tokens < 0:
+            raise ValueError(f"ctx_tokens must be >= 0, got {self.ctx_tokens}")
+        if self.token_feat_dim < 1:
+            raise ValueError(f"token_feat_dim must be >= 1, got {self.token_feat_dim}")
+        if self.vocab_size < 1:
+            raise ValueError(f"vocab_size must be >= 1, got {self.vocab_size}")
+        if self.priv_dim < 0:
+            raise ValueError(f"priv_dim must be >= 0, got {self.priv_dim}")
+        if self.action_dim < 1:
+            raise ValueError(f"action_dim must be >= 1, got {self.action_dim}")
+        if self.d_model < 1 or self.n_heads < 1 or self.d_model % self.n_heads != 0:
+            raise ValueError(f"d_model ({self.d_model}) must be positive and divisible by n_heads ({self.n_heads})")
+        if self.n_layers < 1:
+            raise ValueError(f"n_layers must be >= 1, got {self.n_layers}")
+        if self.ffn_mult < 1:
+            raise ValueError(f"ffn_mult must be >= 1, got {self.ffn_mult}")
+        if self.hl_bins < 2:
+            raise ValueError(f"hl_bins must be >= 2, got {self.hl_bins}")
 
     @property
     def num_tokens(self) -> int:
@@ -334,15 +358,18 @@ def load_safetensors(
     if require_critic and not include_critic:
         raise ValueError(f"Checkpoint {in_path} was exported without privileged critic weights")
 
+    if not include_critic:
+        cfg.priv_dim = 0
     model = PlainCoreCtxNet(cfg)
     tensors = st_load_file(str(in_path), device="cpu")
-    expected_keys = {
-        name for name, _ in model.named_parameters() if include_critic or not name.startswith(_CRITIC_PREFIXES)
-    }
+    expected_keys = {name for name, _ in model.named_parameters()}
     actual_keys = set(tensors.keys())
     missing = expected_keys - actual_keys
     extra = actual_keys - expected_keys
     if missing or extra:
         raise ValueError(f"Key mismatch in {in_path}: missing={sorted(missing)}, extra={sorted(extra)}")
-    model.load_state_dict(tensors, strict=False)
+    for name, tensor in tensors.items():
+        if not bool(torch.isfinite(tensor).all().item()):
+            raise ValueError(f"Non-finite weights detected in {in_path}: tensor {name!r}")
+    model.load_state_dict(tensors, strict=True)
     return model.to(device=device)
