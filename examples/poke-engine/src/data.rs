@@ -20,6 +20,44 @@ use serde::Deserialize;
 pub const VOCAB_SIZE: usize = 2048;
 /// Items present in `gen9randombattle.json` but absent from `poke-engine 0.0.48`'s `Items` enum.
 pub const MISSING_POKE_ENGINE_ITEMS: &[&str] = &["leppaberry", "lightclay", "scopelens"];
+/// Expected playable Gen 9 Random Battle species count: `509` randbats minus `Ditto`
+/// (`moves: ["Transform"]`, `len < 4`; `Imposter`/`Transform` are unimplemented in `poke-engine 0.0.48`).
+pub const EXPECTED_RANDBATS_SPECIES: usize = 508;
+
+/// Map `poke-engine` runtime `FormeChange` IDs back to their base `gen9randombattle.json` species.
+#[inline]
+pub fn base_randbat_species(id: PokemonName) -> PokemonName {
+    match id {
+        PokemonName::PALAFINHERO => PokemonName::PALAFIN,
+        PokemonName::MIMIKYUBUSTED => PokemonName::MIMIKYU,
+        PokemonName::EISCUENOICE => PokemonName::EISCUE,
+        PokemonName::MORPEKOHANGRY => PokemonName::MORPEKO,
+        PokemonName::MINIORMETEOR => PokemonName::MINIOR,
+        PokemonName::WISHIWASHISCHOOL => PokemonName::WISHIWASHI,
+        other => other,
+    }
+}
+
+/// True iff `poke-engine 0.0.48`'s `base_stats()` table defines distinct stats for this forme.
+#[inline]
+pub fn forme_has_distinct_base_stats(id: PokemonName) -> bool {
+    matches!(
+        id,
+        PokemonName::PALAFINHERO
+            | PokemonName::EISCUENOICE
+            | PokemonName::MINIORMETEOR
+            | PokemonName::WISHIWASHISCHOOL
+    )
+}
+
+const TRANSFORMED_FORMES: &[PokemonName] = &[
+    PokemonName::PALAFINHERO,
+    PokemonName::MIMIKYUBUSTED,
+    PokemonName::EISCUENOICE,
+    PokemonName::MORPEKOHANGRY,
+    PokemonName::MINIORMETEOR,
+    PokemonName::WISHIWASHISCHOOL,
+];
 
 #[derive(Debug, Deserialize)]
 struct RawRandbatSpecies {
@@ -364,6 +402,13 @@ impl RandbatsData {
                 base_stats: (bs.hp, bs.atk, bs.def, bs.spa, bs.spd, bs.spe),
                 weight_kg: dex.weightkg.max(0.1),
                 roles,
+            });
+        }
+        for &forme in TRANSFORMED_FORMES {
+            species_vocab.entry(forme as i16).or_insert_with(|| {
+                let v = next_vid;
+                next_vid += 1;
+                v
             });
         }
         let vocab_used = next_vid as usize;

@@ -13,7 +13,7 @@ Clean-room **MIT-licensed** Bitter-Lesson RL, SO-ISMCTS, and cross-game AI SDK b
 ## Workspace Layout
 
 - `crates/retaim-sdk-core`: `GameKernel`, `ObsLayout`, `ObserverEncoder`, `MatchSpawner`, `Determinizer`, `BatchEnv`, `rl_targets`, and `assert_blind_invariance`.
-- `examples/poke-engine`: `< 500` LoC MIT adapter over `pmariglia/poke-engine` (`gen9randombattle`, simultaneous-move imperfect-info benchmark).
+- `examples/poke-engine`: Clean-room MIT adapter over `pmariglia/poke-engine` (`gen9randombattle`, simultaneous-move imperfect-info benchmark, ~1.4k LoC across kernel/data/encoder/determinizer/baselines + Gate 1–4 harness).
 
 ## Contributing
 

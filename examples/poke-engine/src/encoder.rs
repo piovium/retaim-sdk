@@ -8,7 +8,9 @@ use poke_engine::state::{Move, Pokemon, PokemonStatus, Side};
 use retaim_sdk_core::{GameKernel, ObsLayout, ObserverEncoder};
 
 use crate::data::{RandbatsData, VOCAB_SIZE};
-use crate::kernel::{ACTION_SPACE_SIZE, MOVE_INDICES, PokeKernel, PokeState, pkmn_idx_to_usize};
+use crate::kernel::{
+    ACTION_SPACE_SIZE, MOVE_INDICES, PokeKernel, PokeState, SideEvidence, pkmn_idx_to_usize,
+};
 
 pub const GLOBAL_DIM: usize = 48;
 pub const CORE_TOKENS: usize = 22;
@@ -38,7 +40,7 @@ fn write_pokemon(
     side: &Side,
     slot: usize,
     is_revealed: bool,
-    is_opp: bool,
+    opp_ev: Option<&SideEvidence>,
     data: &RandbatsData,
 ) -> i32 {
     if !is_revealed {
@@ -48,7 +50,7 @@ fn write_pokemon(
     let is_active = pkmn_idx_to_usize(side.active_index) == slot;
     let raw_hp_frac = ((p.hp.max(0) as f32) / (p.maxhp.max(1) as f32)).clamp(0.0, 1.0);
     // Opponent HP on Showdown is revealed only as integer percentage (0..100%).
-    let hp_frac = if is_opp {
+    let hp_frac = if opp_ev.is_some() {
         if p.hp <= 0 {
             0.0
         } else {
@@ -74,6 +76,19 @@ fn write_pokemon(
     write_status(&mut f[12..18], p.status);
     f[18] = (p.types.0 as u8 as f32) / 20.0;
     f[19] = (p.types.1 as u8 as f32) / 20.0;
+    // Public Tera type: own mons always visible; opponent only once Terastallized/revealed.
+    f[20] = match opp_ev {
+        None => (p.tera_type as u8 as f32) / 20.0,
+        Some(ev) => {
+            if let Some(t) = ev.revealed_tera[slot] {
+                (t as u8 as f32) / 20.0
+            } else if p.terastallized {
+                (p.tera_type as u8 as f32) / 20.0
+            } else {
+                0.0
+            }
+        }
+    };
     data.species_vocab.get(&(p.id as i16)).copied().unwrap_or(0)
 }
 
@@ -199,12 +214,13 @@ impl ObserverEncoder<PokeKernel> for PokeEncoder {
 
         // Core [0..6]: own 6 Pokémon (full public view of own party).
         for (i, tok) in token_ids.iter_mut().enumerate().take(6) {
-            *tok = write_pokemon(tok_slice(tf, i), own, i, true, false, &game.data);
+            *tok = write_pokemon(tok_slice(tf, i), own, i, true, None, &game.data);
         }
         // Core [6..12]: opponent 6 Pokémon (STRICTLY revealed only).
         for i in 0..6 {
             let rev = (opp_ev.revealed_party_mask & (1 << i)) != 0;
-            token_ids[6 + i] = write_pokemon(tok_slice(tf, 6 + i), opp, i, rev, true, &game.data);
+            token_ids[6 + i] =
+                write_pokemon(tok_slice(tf, 6 + i), opp, i, rev, Some(opp_ev), &game.data);
         }
         // Core [12..16]: own active 4 moves.
         let own_act = own.get_active_immutable();

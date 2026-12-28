@@ -3,70 +3,25 @@
 
 //! Slice 1 hard CPU gate runner for `retaim-poke-adapter`:
 //! 1. 10,000-battle random fuzz (0 panics, 0 infinite loops)
-//! 2. Zero-hidden-info-leak invariance test across 200+ mid-battle states
+//! 2. Zero-hidden-info-leak invariance test (incl. `State::serialize()`) across 220 battles
 //! 3. Multi-core `BatchEnv` CPU SPS benchmark (N=256 / N=512)
-//! 4. 3-tier paired-mirror baseline arena (64 pairs = 128g per matchup)
+//! 4. Fair 3-tier paired-mirror baseline arena (swapped teams & RNG seeds)
 
 use std::sync::Arc;
 use std::time::Instant;
 
 use retaim_poke_adapter::{
-    Baseline, DEFAULT_MAX_TURNS, PokeDeterminizer, PokeEncoder, PokeKernel, PokeSpawner, PokeState,
-    RandbatsData, pick_action,
+    Baseline, DEFAULT_MAX_TURNS, PokeDeterminizer, PokeEncoder, PokeKernel, PokeSpawner,
+    RandbatsData, perturb_hidden_for_test, pick_action,
 };
 use retaim_sdk_core::{
-    BatchEnv, GameKernel, MatchSpawner, SplitMix64, StepBuffers, assert_blind_invariance,
+    BatchEnv, Determinizer, GameKernel, MatchSpawner, SplitMix64, StepBuffers,
+    assert_blind_invariance,
 };
 
 fn elo_delta(score: f64) -> f64 {
     let s = score.clamp(1e-4, 1.0 - 1e-4);
     -400.0 * ((1.0 / s) - 1.0).log10()
-}
-
-fn perturb_hidden(game: &PokeKernel, st: &PokeState, seed: u64, observer: u8) -> PokeState {
-    let mut r = SplitMix64::new(seed);
-    let mut out = st.clone();
-    let opp = (1 - observer) as usize;
-    let ev = &out.evidence[opp];
-    let side = if opp == 0 {
-        &mut out.inner.side_one
-    } else {
-        &mut out.inner.side_two
-    };
-    for slot in 0..6 {
-        if (ev.revealed_party_mask & (1 << slot)) == 0 {
-            let spec = &game.data.species[r.gen_range(game.data.species.len())];
-            side.pokemon.pkmn[slot] = game.data.sample_pokemon(spec, &[], &mut r);
-        } else {
-            let cur = &side.pokemon.pkmn[slot];
-            let hp_frac = ((cur.hp.max(0) as f32) / (cur.maxhp.max(1) as f32)).clamp(0.0, 1.0);
-            let alive = cur.hp > 0;
-            let status = cur.status;
-            let tera = cur.terastallized;
-            let cur_types = cur.types;
-            let req = ev.revealed_move_list(slot);
-            if let Some(&sp_i) = game.data.by_name.get(&(cur.id as i16)) {
-                let mut rep = game
-                    .data
-                    .sample_pokemon(&game.data.species[sp_i], &req, &mut r);
-                rep.hp = if alive {
-                    ((rep.maxhp as f32) * hp_frac)
-                        .round()
-                        .clamp(1.0, rep.maxhp as f32) as i16
-                } else {
-                    0
-                };
-                rep.status = status;
-                rep.terastallized = tera;
-                rep.types = cur_types;
-                if let Some(t) = ev.revealed_tera[slot] {
-                    rep.tera_type = t;
-                }
-                side.pokemon.pkmn[slot] = rep;
-            }
-        }
-    }
-    out
 }
 
 fn run_pair_matchup(kernel: &PokeKernel, label: &str, a: Baseline, b: Baseline, pairs: usize) {
@@ -79,7 +34,7 @@ fn run_pair_matchup(kernel: &PokeKernel, label: &str, a: Baseline, b: Baseline, 
     let t0 = Instant::now();
 
     for p in 0..pairs {
-        let seed = 0x5EED_0000_0000u64 ^ (p as u64);
+        let seed = 0x5EED_0000_0000_u64 ^ (p as u64);
         for swap in [false, true] {
             let mut st = spawner.spawn(kernel, seed, p, 0);
             let mut rng = SplitMix64::mix(seed, if swap { 99 } else { 11 });
@@ -106,7 +61,7 @@ fn run_pair_matchup(kernel: &PokeKernel, label: &str, a: Baseline, b: Baseline, 
     let games = (pairs * 2) as f64;
     let score = a_pts / games;
     println!(
-        "[arena] {label:42} | W-L-D={w:3}-{l:3}-{d:2} | score={:.3} | Elo={:+6.1} | avg_turns={:.1} | {:.1}s",
+        "[arena] {label:44} | W-L-D={w:3}-{l:3}-{d:2} | score={:.3} | Elo={:+6.1} | avg_turns={:.1} | {:.1}s",
         score,
         elo_delta(score),
         total_turns as f64 / games,
@@ -136,7 +91,7 @@ fn main() {
     let mut m0 = vec![0.0f32; 15];
     let mut m1 = vec![0.0f32; 15];
     for g in 0..10_000u64 {
-        let mut st = spawner.spawn(&kernel, 0xF022_0000u64 ^ g, 0, g as usize);
+        let mut st = spawner.spawn(&kernel, 0xF022_0000_u64 ^ g, 0, g as usize);
         let mut r = SplitMix64::new(0x000A_11CE_0000_u64 ^ g);
         while !kernel.is_terminal(&st) {
             let n0 = kernel.legal_mask_into(&st, 0, &mut m0);
@@ -174,11 +129,13 @@ fn main() {
         turns_sum as f64 / 10_000.0
     );
 
-    // Gate 2: Zero-hidden-info-leak test across 220 mid-battle states
+    // Gate 2: Zero-hidden-info-leak test (incl. `State::serialize()`) across 220 battles
     let mut checked = 0usize;
+    let mut pa = Vec::new();
+    let mut pb = Vec::new();
     for g in 0..220u64 {
-        let mut st = spawner.spawn(&kernel, 0xB11D_0000u64 ^ g, 0, g as usize);
-        let mut r = SplitMix64::new(0xC0DE_0000u64 ^ g);
+        let mut st = spawner.spawn(&kernel, 0xB11D_0000_u64 ^ g, 0, g as usize);
+        let mut r = SplitMix64::new(0xC0DE_0000_u64 ^ g);
         let target_turns = 2 + r.gen_range(14);
         for _ in 0..target_turns {
             if kernel.is_terminal(&st) {
@@ -189,6 +146,7 @@ fn main() {
             kernel.step_joint(&mut st, [a0, a1], &mut r.0);
         }
         for obs in [0u8, 1u8] {
+            let sd = 0xBEEF_0000_u64 ^ (g * 2 + obs as u64);
             assert_blind_invariance(
                 &kernel,
                 &encoder,
@@ -196,13 +154,20 @@ fn main() {
                 &st,
                 obs,
                 None,
-                |k, s, seed| perturb_hidden(k, s, seed, obs),
-                0xBEEF_0000u64 ^ (g * 2 + obs as u64),
+                |k, s, seed| perturb_hidden_for_test(k, s, seed, obs),
+                sd,
             );
+            let pert = perturb_hidden_for_test(&kernel, &st, sd, obs);
+            let (mut ra, mut rb) = (sd, sd);
+            det.sample_particles(&kernel, &st, obs, None, 2, &mut ra, &mut pa);
+            det.sample_particles(&kernel, &pert, obs, None, 2, &mut rb, &mut pb);
+            for (wa, wb) in pa.iter().zip(pb.iter()) {
+                assert_eq!(wa.inner.serialize(), wb.inner.serialize());
+            }
             checked += 1;
         }
     }
-    println!("[gate2-blind] PASS ({checked} mid-battle observer views, 0 leaks)");
+    println!("[gate2-blind] PASS ({checked} mid-battle observer views, serialize-exact, 0 leaks)");
 
     // Gate 3: Multi-core BatchEnv SPS benchmark
     for n_envs in [256usize, 512] {
@@ -249,38 +214,38 @@ fn main() {
         );
     }
 
-    // Gate 4: 3-tier paired-mirror baseline arena (64 pairs = 128g per pair)
+    // Gate 4: Fair 3-tier paired-mirror baseline arena (iteration-matched MCTS, seat-symmetric D2)
     run_pair_matchup(
         &kernel,
-        "Eval1Ply vs Random",
-        Baseline::Eval1Ply,
+        "OracleEval1Ply vs Random",
+        Baseline::OracleEval1Ply,
         Baseline::Random,
         64,
     );
     run_pair_matchup(
         &kernel,
-        "Expectiminimax(d=2) vs Eval1Ply",
-        Baseline::ExpectiminimaxD2,
-        Baseline::Eval1Ply,
+        "OracleExpectiminimax(d=2) vs OracleEval1Ply",
+        Baseline::OracleExpectiminimaxD2,
+        Baseline::OracleEval1Ply,
         32,
     );
     run_pair_matchup(
         &kernel,
-        "BlindMcts(4x12ms) vs Eval1Ply",
+        "BlindMcts(4x1000) vs BlindEval1Ply(4)",
         Baseline::BlindMcts {
             worlds: 4,
-            ms_total: 48,
+            iters_per_world: 1000,
         },
-        Baseline::Eval1Ply,
+        Baseline::BlindEval1Ply { worlds: 4 },
         16,
     );
     run_pair_matchup(
         &kernel,
-        "OracleMcts(48ms) vs BlindMcts(4x12ms)",
-        Baseline::OracleMcts { ms_total: 48 },
+        "OracleMcts(4000) vs BlindMcts(4x1000)",
+        Baseline::OracleMcts { iters_total: 4000 },
         Baseline::BlindMcts {
             worlds: 4,
-            ms_total: 48,
+            iters_per_world: 1000,
         },
         16,
     );

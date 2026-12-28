@@ -35,7 +35,11 @@ pub fn hl_gauss_targets_into(target: f32, sigma: f32, out: &mut [f32]) {
     let mut cdf_prev = 0.5 * (1.0 + erf_f32((v_min - mu) * denom));
     let mut sum = 0.0f32;
     for (i, slot) in out.iter_mut().enumerate() {
-        let right = v_min + ((i + 1) as f32) * width;
+        let right = if i + 1 == k {
+            v_max
+        } else {
+            v_min + ((i + 1) as f32) * width
+        };
         let cdf_next = 0.5 * (1.0 + erf_f32((right - mu) * denom));
         let p = (cdf_next - cdf_prev).max(0.0);
         *slot = p;
@@ -69,6 +73,9 @@ pub fn hl_gauss_expectation(probs: &[f32]) -> f32 {
 /// Alternating-turn / single-player GAE and `gamma = 1.0` return targets.
 ///
 /// Sign flip occurs strictly when `actor[t+1] != actor[t]` (never flips for 1P POMDP).
+/// `out_z` is clamped to `[-1.0, 1.0]` only on output (assuming bounded game outcomes
+/// consistent with `GameKernel::terminal_value`); `z_acc` stays unclamped during recursion
+/// so PBRS shaping potentials telescope cleanly.
 #[allow(clippy::too_many_arguments)]
 pub fn compute_alternating_gae_z_targets(
     rewards: &[f32],
@@ -128,7 +135,7 @@ pub struct SimTargetInputs<'a> {
     pub acted_mask: &'a [f32],
     /// Bootstrap value `V_i(s_T)` `[N, 2]`.
     pub last_values: &'a [f32],
-    /// Terminal scalar return fallback for trailing `z` `[N, 2]`.
+    /// Unregularized trailing return bootstrap for `z_targets` `[N, 2]`.
     pub last_returns: &'a [f32],
     pub rnad_eta: f32,
     pub gamma: f32,
@@ -141,18 +148,22 @@ pub struct SimTargetOutputs<'a> {
     pub shaped_rewards: &'a mut [f32],
     pub advantages: &'a mut [f32],
     pub returns: &'a mut [f32],
+    /// Unregularized MC outcome target accumulated from raw `rewards` (clamped only on output).
     pub z_targets: &'a mut [f32],
     pub policy_mask: &'a mut [f32],
     pub value_mask: &'a mut [f32],
 }
 
-/// Exact simultaneous-move R-NaD GAE target calculation honoring two critical invariants:
+/// Exact simultaneous-move R-NaD GAE target calculation honoring three invariants:
 /// 1. **Zero-sum R-NaD symmetry**: `r_i' = r_i - eta * KL_i + eta * KL_{1-i}`, ensuring
-///    `r_0' + r_1' == r_0 + r_1` exactly on every turn.
+///    `r_0' + r_1' == r_0 + r_1` on every turn.
 /// 2. **Semi-MDP carry-through for asymmetric forced waits**: when `acted_mask[t, e, s] == 0`
 ///    and the episode did NOT terminate, the seat had no decision (`policy_mask = 0`,
 ///    `value_mask = 0`), and GAE propagates across step `t` with `gamma_eff = 1.0`,
-///    `lambda_eff = 1.0` so the prior decision suffers ZERO spurious discount decay.
+///    `lambda_eff = 1.0` so the prior decision suffers zero spurious discount decay.
+/// 3. **Exact unclamped `z_targets` recursion**: `z_acc` accumulates raw unregularized
+///    `inp.rewards` independently of `pending_rew`, never double-counting terminal waits
+///    and never breaking PBRS telescoping via in-loop clamping.
 pub fn compute_simultaneous_gae_z_targets(
     inp: &SimTargetInputs<'_>,
     out: &mut SimTargetOutputs<'_>,
@@ -177,16 +188,13 @@ pub fn compute_simultaneous_gae_z_targets(
     let idx = |t: usize, e: usize, s: usize| ((t * n) + e) * 2 + s;
 
     for e in 0..n {
-        let mut gae_next = [inp.last_values[e * 2], inp.last_values[e * 2 + 1]];
-        // Track next active value & pending reward accumulated over any skipped forced-wait steps.
-        let mut next_val = gae_next;
+        let mut next_val = [inp.last_values[e * 2], inp.last_values[e * 2 + 1]];
         let mut gae = [0.0f32; 2];
         let mut z_acc = [inp.last_returns[e * 2], inp.last_returns[e * 2 + 1]];
         let mut pending_rew = [0.0f32; 2];
 
         for t in (0..t_len).rev() {
             let done = inp.dones[t * n + e] > 0.5;
-            let not_done = if done { 0.0 } else { 1.0 };
 
             let k0 = if inp.acted_mask[idx(t, e, 0)] > 0.5 {
                 inp.kl[idx(t, e, 0)]
@@ -205,12 +213,14 @@ pub fn compute_simultaneous_gae_z_targets(
             for s in 0..2usize {
                 let k = idx(t, e, s);
                 let acted = inp.acted_mask[k] > 0.5;
+                let raw_r = inp.rewards[k];
                 out.shaped_rewards[k] = r_pair[s];
 
                 if done {
-                    // Episode ended on turn `t`: reset carry-through and clear next_val.
-                    pending_rew[s] = 0.0;
+                    z_acc[s] = raw_r;
+                    out.z_targets[k] = z_acc[s].clamp(-1.0, 1.0);
                     if acted {
+                        pending_rew[s] = 0.0;
                         let delta = r_pair[s] - inp.values[k];
                         gae[s] = delta;
                         out.advantages[k] = gae[s];
@@ -218,10 +228,7 @@ pub fn compute_simultaneous_gae_z_targets(
                         out.policy_mask[k] = 1.0;
                         out.value_mask[k] = 1.0;
                         next_val[s] = inp.values[k];
-                        z_acc[s] = r_pair[s].clamp(-1.0, 1.0);
-                        out.z_targets[k] = z_acc[s];
                     } else {
-                        // Waiting seat at terminal transition: fold terminal reward into prior decision!
                         pending_rew[s] = r_pair[s];
                         gae[s] = 0.0;
                         out.advantages[k] = 0.0;
@@ -229,37 +236,31 @@ pub fn compute_simultaneous_gae_z_targets(
                         out.policy_mask[k] = 0.0;
                         out.value_mask[k] = 0.0;
                         next_val[s] = 0.0;
-                        z_acc[s] = r_pair[s].clamp(-1.0, 1.0);
-                        out.z_targets[k] = z_acc[s];
                     }
-                } else if acted {
-                    let eff_r = r_pair[s] + pending_rew[s];
-                    let has_real_bootstrap = next_val[s] != 0.0 || not_done > 0.0;
-                    let target_v = if has_real_bootstrap { next_val[s] } else { 0.0 };
-                    let delta = eff_r + inp.gamma * target_v - inp.values[k];
-                    gae[s] = delta + inp.gamma * inp.gae_lambda * gae[s];
-                    out.advantages[k] = gae[s];
-                    out.returns[k] = gae[s] + inp.values[k];
-                    out.policy_mask[k] = 1.0;
-                    out.value_mask[k] = 1.0;
-                    z_acc[s] = (eff_r + z_acc[s]).clamp(-1.0, 1.0);
-                    out.z_targets[k] = z_acc[s];
-                    next_val[s] = inp.values[k];
-                    pending_rew[s] = 0.0;
                 } else {
-                    // Asymmetric forced wait (`MoveChoice::None`): carry GAE & rewards with ZERO decay!
-                    pending_rew[s] += r_pair[s];
-                    out.advantages[k] = 0.0;
-                    out.returns[k] = 0.0;
-                    out.policy_mask[k] = 0.0;
-                    out.value_mask[k] = 0.0;
-                    out.z_targets[k] = z_acc[s];
-                    // `gae[s]`, `next_val[s]`, and `z_acc[s]` intentionally pass straight through untouched.
+                    z_acc[s] += raw_r;
+                    out.z_targets[k] = z_acc[s].clamp(-1.0, 1.0);
+                    if acted {
+                        let eff_r = r_pair[s] + pending_rew[s];
+                        let delta = eff_r + inp.gamma * next_val[s] - inp.values[k];
+                        gae[s] = delta + inp.gamma * inp.gae_lambda * gae[s];
+                        out.advantages[k] = gae[s];
+                        out.returns[k] = gae[s] + inp.values[k];
+                        out.policy_mask[k] = 1.0;
+                        out.value_mask[k] = 1.0;
+                        next_val[s] = inp.values[k];
+                        pending_rew[s] = 0.0;
+                    } else {
+                        pending_rew[s] += r_pair[s];
+                        out.advantages[k] = 0.0;
+                        out.returns[k] = 0.0;
+                        out.policy_mask[k] = 0.0;
+                        out.value_mask[k] = 0.0;
+                        // `gae[s]` and `next_val[s]` intentionally pass straight through untouched.
+                    }
                 }
             }
-            gae_next = next_val;
         }
-        let _ = gae_next;
     }
 }
 
@@ -280,7 +281,7 @@ mod tests {
     }
 
     #[test]
-    fn simultaneous_rnad_preserves_exact_zero_sum() {
+    fn simultaneous_rnad_preserves_exact_zero_sum_and_clean_z_targets() {
         let t_len = 3;
         let num_envs = 1;
         let rewards = [0.0, 0.0, 0.0, 0.0, 1.0, -1.0];
@@ -288,8 +289,6 @@ mod tests {
         let values = [0.1, -0.1, 0.2, -0.2, 0.3, -0.3];
         let dones = [0.0, 0.0, 1.0];
         let acted_mask = [1.0, 1.0, 1.0, 1.0, 1.0, 0.0];
-        let last_values = [0.0, 0.0];
-        let last_returns = [0.0, 0.0];
 
         let mut sr = [0.0; 6];
         let mut adv = [0.0; 6];
@@ -307,8 +306,8 @@ mod tests {
                 values: &values,
                 dones: &dones,
                 acted_mask: &acted_mask,
-                last_values: &last_values,
-                last_returns: &last_returns,
+                last_values: &[0.0, 0.0],
+                last_returns: &[0.0, 0.0],
                 rnad_eta: 0.025,
                 gamma: 0.99,
                 gae_lambda: 0.95,
@@ -325,16 +324,126 @@ mod tests {
         for t in 0..t_len {
             let sum_r = sr[t * 2] + sr[t * 2 + 1];
             assert!(sum_r.abs() < 1e-6, "t={t} zero-sum violated: {sum_r}");
+            // `z_targets` must remain pure raw outcomes (uncontaminated by R-NaD KL).
+            assert!((z[t * 2] - 1.0).abs() < 1e-6, "t={t} s0 z={}", z[t * 2]);
+            assert!(
+                (z[t * 2 + 1] - (-1.0)).abs() < 1e-6,
+                "t={t} s1 z={}",
+                z[t * 2 + 1]
+            );
         }
     }
 
     #[test]
+    fn simultaneous_done_wait_does_not_double_count_or_break_pbrs_telescoping() {
+        let mut sr = [0.0; 4];
+        let mut adv = [0.0; 4];
+        let mut ret = [0.0; 4];
+        let mut z = [0.0; 4];
+        let mut pm = [0.0; 4];
+        let mut vm = [0.0; 4];
+
+        // Case 1: Draw with PBRS (r_1=+0.4, r_0=-0.4) and seat 1 waiting at terminal step.
+        compute_simultaneous_gae_z_targets(
+            &SimTargetInputs {
+                t_len: 2,
+                num_envs: 1,
+                rewards: &[0.4, -0.4, -0.4, 0.4],
+                kl: &[0.0; 4],
+                values: &[0.0; 4],
+                dones: &[0.0, 1.0],
+                acted_mask: &[1.0, 1.0, 1.0, 0.0],
+                last_values: &[0.0, 0.0],
+                last_returns: &[0.0, 0.0],
+                rnad_eta: 0.0,
+                gamma: 0.99,
+                gae_lambda: 0.95,
+            },
+            &mut SimTargetOutputs {
+                shaped_rewards: &mut sr,
+                advantages: &mut adv,
+                returns: &mut ret,
+                z_targets: &mut z,
+                policy_mask: &mut pm,
+                value_mask: &mut vm,
+            },
+        );
+        assert!(
+            z[1].abs() < 1e-6,
+            "double-count in draw PBRS: z[0,1]={}",
+            z[1]
+        );
+        assert!(ret[1].abs() < 1e-6, "ret[0,1]={}", ret[1]);
+
+        // Case 2: Fractional terminal reward -0.5 with seat 1 waiting at terminal step.
+        compute_simultaneous_gae_z_targets(
+            &SimTargetInputs {
+                t_len: 2,
+                num_envs: 1,
+                rewards: &[0.0, 0.0, 0.5, -0.5],
+                kl: &[0.0; 4],
+                values: &[0.0; 4],
+                dones: &[0.0, 1.0],
+                acted_mask: &[1.0, 1.0, 1.0, 0.0],
+                last_values: &[0.0, 0.0],
+                last_returns: &[0.0, 0.0],
+                rnad_eta: 0.0,
+                gamma: 0.99,
+                gae_lambda: 0.95,
+            },
+            &mut SimTargetOutputs {
+                shaped_rewards: &mut sr,
+                advantages: &mut adv,
+                returns: &mut ret,
+                z_targets: &mut z,
+                policy_mask: &mut pm,
+                value_mask: &mut vm,
+            },
+        );
+        assert!((z[1] - (-0.5)).abs() < 1e-6, "expected -0.5, got {}", z[1]);
+
+        // Case 3: Win +1.0 with PBRS step exceeding 1.0 (r_1=+1.2, r_0=-0.2) must telescope to 1.0.
+        compute_simultaneous_gae_z_targets(
+            &SimTargetInputs {
+                t_len: 2,
+                num_envs: 1,
+                rewards: &[-0.2, 0.2, 1.2, -1.2],
+                kl: &[0.0; 4],
+                values: &[0.0; 4],
+                dones: &[0.0, 1.0],
+                acted_mask: &[1.0, 1.0, 1.0, 1.0],
+                last_values: &[0.0, 0.0],
+                last_returns: &[0.0, 0.0],
+                rnad_eta: 0.0,
+                gamma: 0.99,
+                gae_lambda: 0.95,
+            },
+            &mut SimTargetOutputs {
+                shaped_rewards: &mut sr,
+                advantages: &mut adv,
+                returns: &mut ret,
+                z_targets: &mut z,
+                policy_mask: &mut pm,
+                value_mask: &mut vm,
+            },
+        );
+        assert!(
+            (z[0] - 1.0).abs() < 1e-6,
+            "PBRS broke clamp: z[0,0]={}",
+            z[0]
+        );
+        assert!(
+            (z[1] - (-1.0)).abs() < 1e-6,
+            "PBRS broke clamp: z[0,1]={}",
+            z[1]
+        );
+    }
+
+    #[test]
     fn forced_wait_has_zero_extra_gae_decay() {
-        // Seat 1 faces a forced wait at t=1 (P0 force-switch after KO).
-        // Seat 1's advantage at t=0 MUST match a 2-step trajectory with t=1 collapsed out!
         let rewards_full = [0.0, 0.0, 0.0, 0.0, -1.0, 1.0];
         let kl = [0.0; 6];
-        let values_full = [0.0, 0.2, 0.5, 0.99, 0.0, 0.6]; // values[1, s=1]=0.99 MUST be ignored!
+        let values_full = [0.0, 0.2, 0.5, 0.99, 0.0, 0.6];
         let dones_full = [0.0, 0.0, 1.0];
         let acted_full = [1.0, 1.0, 1.0, 0.0, 1.0, 1.0];
 
@@ -372,7 +481,6 @@ mod tests {
         assert_eq!(vm[2 + 1], 0.0);
         assert_eq!(adv[2 + 1], 0.0);
 
-        // Compare Seat 1 at t=0 against direct 2-step sequence [(r=0, v=0.2), (r=1.0, v=0.6, done)]
         let mut adv_ref = [0.0; 4];
         let mut sr_ref = [0.0; 4];
         let mut ret_ref = [0.0; 4];
@@ -416,7 +524,6 @@ mod tests {
         let mut adv = [0.0; 2];
         let mut ret = [0.0; 2];
         let mut z = [0.0; 2];
-        // Alternating: sign flips between actor 0 and actor 1
         compute_alternating_gae_z_targets(
             &[0.0, 1.0],
             &[0.2, 0.4],
@@ -433,7 +540,6 @@ mod tests {
         assert!((z[0] - (-1.0)).abs() < 1e-6);
         assert!((z[1] - 1.0).abs() < 1e-6);
 
-        // Single-player: actor is always 0, never flips
         compute_alternating_gae_z_targets(
             &[0.1, 0.9],
             &[0.2, 0.4],

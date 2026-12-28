@@ -10,7 +10,8 @@ use crate::traits::{Determinizer, GameKernel, ObserverEncoder};
 /// 2. Public `token_ids` bit-identical
 /// 3. Public `action_mask` bit-identical
 /// 4. Optional `public_infoset_hash` identical
-/// 5. Sampled `Determinizer` particles bit-identical (via observer view equality under fixed RNG)
+/// 5. Sampled `Determinizer` particles bit-identical across public obs, token IDs,
+///    `action_mask`, and (when `priv_dim > 0`) `encode_privileged`.
 #[allow(clippy::too_many_arguments)]
 pub fn assert_blind_invariance<G, E, D, F>(
     game: &G,
@@ -103,15 +104,21 @@ pub fn assert_blind_invariance<G, E, D, F>(
         parts_b.len(),
         "particle count leaked hidden state"
     );
-    let opp = 1 - observer;
+
+    let opp = if game.num_players() > 1 {
+        1 - observer
+    } else {
+        observer
+    };
     let mut po_a = vec![0.0f32; layout.obs_f32_dim()];
     let mut pt_a = vec![0i32; layout.num_tokens()];
     let mut pm_a = vec![0.0f32; layout.action_dim];
     let mut po_b = vec![0.0f32; layout.obs_f32_dim()];
     let mut pt_b = vec![0i32; layout.num_tokens()];
     let mut pm_b = vec![0.0f32; layout.action_dim];
+    let mut pv_a = vec![0.0f32; layout.priv_dim];
+    let mut pv_b = vec![0.0f32; layout.priv_dim];
     for (w, (pa, pb)) in parts_a.iter().zip(parts_b.iter()).enumerate() {
-        // Under identical observer view and fixed RNG, determinized opponent hidden states must match bit-for-bit.
         encoder.encode_public(game, pa, opp, &mut po_a, &mut pt_a, &mut pm_a);
         encoder.encode_public(game, pb, opp, &mut po_b, &mut pt_b, &mut pm_b);
         assert_eq!(
@@ -124,6 +131,24 @@ pub fn assert_blind_invariance<G, E, D, F>(
                 b.to_bits(),
                 "determinizer particle {w} obs[{idx}] leaked ground truth: {a} vs {b}"
             );
+        }
+        for (idx, (a, b)) in pm_a.iter().zip(pm_b.iter()).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "determinizer particle {w} action_mask[{idx}] leaked ground truth: {a} vs {b}"
+            );
+        }
+        if layout.priv_dim > 0 {
+            encoder.encode_privileged(game, pa, observer, &mut pv_a);
+            encoder.encode_privileged(game, pb, observer, &mut pv_b);
+            for (idx, (a, b)) in pv_a.iter().zip(pv_b.iter()).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "determinizer particle {w} priv_f32[{idx}] leaked ground truth: {a} vs {b}"
+                );
+            }
         }
     }
 }
