@@ -1,0 +1,28 @@
+[package]
+name = "retaim-sdk-py"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[lib]
+name = "_native"
+crate-type = ["cdylib"]
+
+[lints.rust]
+unsafe_code = "allow"
+unused_imports = "deny"
+
+[lints.clippy]
+all = "warn"
+perf = "warn"
+
+[dependencies]
+retaim-sdk-core = { path = "../retaim-sdk-core" }
+retaim-poke-adapter = { path = "../../examples/poke-engine" }
+rayon = "1.10"
+pyo3 = { version = "0.30.1", features = ["extension-module", "abi3-py311"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

@@ -4,6 +4,9 @@ members = [
     "crates/retaim-sdk-core",
     "examples/poke-engine",
 ]
+exclude = [
+    "crates/retaim-sdk-py",
+]
 
 [workspace.package]
 edition = "2024"

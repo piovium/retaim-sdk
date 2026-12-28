@@ -9,5 +9,10 @@
 __pycache__/
 *.pyc
 .pytest_cache/
+.ruff_cache/
+*.so
+*.pyd
+crates/retaim-sdk-py/Cargo.lock
+crates/retaim-sdk-py/target/
 runs/
 .DS_Store

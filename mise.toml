@@ -1,0 +1,27 @@
+# Copyright (C) 2026 Piovium Labs
+# SPDX-License-Identifier: MIT
+
+[tools]
+python = "3.12"
+uv = "0.11"
+
+[tasks.verify-rs]
+description = "Run pure-Rust workspace fmt, clippy, and tests"
+run = [
+  "cargo fmt --all -- --check",
+  "cargo clippy --workspace --all-targets -- -D warnings",
+  "cargo test --workspace",
+]
+
+[tasks.sync-py]
+description = "Install Python trainer environment and build the PyO3 native bridge"
+run = "uv sync"
+
+[tasks.verify-py]
+description = "Lint and test PyO3 bridge and Python trainer"
+run = [
+  "cargo fmt --manifest-path crates/retaim-sdk-py/Cargo.toml --check",
+  "cargo clippy --manifest-path crates/retaim-sdk-py/Cargo.toml --lib -- -D warnings",
+  "uv run ruff check python",
+  "uv run pytest -v python/tests",
+]

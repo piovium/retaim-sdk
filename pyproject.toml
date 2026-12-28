@@ -1,0 +1,52 @@
+[build-system]
+requires = ["maturin>=1.16,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "retaim-sdk-train"
+version = "0.1.0"
+description = "Clean-room MIT simultaneous-move RL trainer for Retaim SDK"
+requires-python = ">=3.11,<3.13"
+license = { text = "MIT" }
+dependencies = [
+    "torch>=2.7.0",
+    "safetensors>=0.4.5",
+    "numpy>=2.0.0",
+]
+
+[dependency-groups]
+dev = [
+    "ruff>=0.11",
+    "pytest>=8.0",
+]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.maturin]
+manifest-path = "crates/retaim-sdk-py/Cargo.toml"
+module-name = "retaim_sdk_train._native"
+python-source = "python"
+profile = "release"
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
+
+[tool.uv.sources]
+torch = [
+    { index = "pytorch-cu128", marker = "sys_platform == 'linux'" },
+]
+
+[tool.uv]
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "crates/retaim-sdk-core/src/**/*.rs" },
+    { file = "crates/retaim-sdk-core/Cargo.toml" },
+    { file = "examples/poke-engine/src/**/*.rs" },
+    { file = "examples/poke-engine/Cargo.toml" },
+    { file = "crates/retaim-sdk-py/src/**/*.rs" },
+    { file = "crates/retaim-sdk-py/Cargo.toml" },
+]

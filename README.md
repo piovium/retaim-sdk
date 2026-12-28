@@ -13,7 +13,23 @@ Clean-room **MIT-licensed** Bitter-Lesson RL, SO-ISMCTS, and cross-game AI SDK b
 ## Workspace Layout
 
 - `crates/retaim-sdk-core`: `GameKernel`, `ObsLayout`, `ObserverEncoder`, `MatchSpawner`, `Determinizer`, `BatchEnv`, `rl_targets`, and `assert_blind_invariance`.
-- `examples/poke-engine`: Clean-room MIT adapter over `pmariglia/poke-engine` (`gen9randombattle`, simultaneous-move imperfect-info benchmark, ~1.4k LoC across kernel/data/encoder/determinizer/baselines + Gate 1–4 harness).
+- `crates/retaim-sdk-py`: Clean-room MIT PyO3 (`abi3-py311`) bridge exposing zero-copy pointer-based `PyPokeBatchEnv`, paired-mirror `PyPokeVsBaselineEnv`, simultaneous R-NaD GAE targets, and HL-Gauss bin targets (excluded from pure-Rust workspace).
+- `python/retaim_sdk_train`: Minimal clean-room MIT PyTorch trainer (`PlainCoreCtxNet`, `SlicedSOAP`, `SlicedMuon`, `DeferredMcBuffer`, `PfspPool`, `HealthGateState`, `SpotPreemptionWatcher`, `RetaimTrainer`).
+- `examples/poke-engine`: Clean-room MIT adapter over `pmariglia/poke-engine` (`gen9randombattle`, simultaneous-move imperfect-info benchmark, kernel/data/encoder/determinizer/baselines + Gate 1–4 harness).
+
+## Quick Verification
+
+```bash
+# Pure-Rust core & poke-engine adapter
+cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
+
+# PyO3 bridge & Python trainer
+cargo fmt --manifest-path crates/retaim-sdk-py/Cargo.toml --check
+cargo clippy --manifest-path crates/retaim-sdk-py/Cargo.toml --lib -- -D warnings
+uv sync
+uv run ruff check python
+uv run pytest -v python/tests
+```
 
 ## Contributing
 
