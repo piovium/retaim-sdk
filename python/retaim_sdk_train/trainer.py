@@ -877,23 +877,24 @@ class RetaimTrainer:
         n_tot = int(p_obs.shape[0])
         n_steps_cap = max(1, min(self.cfg.minibatches, self.cfg.ppg_max_steps))
         mb_sz = max(1, math.ceil(n_tot / n_steps_cap))
+        micro_bsz = max(1, int(self.cfg.ppg_micro_bsz))
         nb = self.use_pin
 
+        old_chunk = max(1, min(mb_sz, micro_bsz))
         with torch.no_grad():
             old_logits = []
-            for s in range(0, n_tot, mb_sz):
+            for s in range(0, n_tot, old_chunk):
                 with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.use_amp):
                     o_old = self.net(
-                        p_obs[s : s + mb_sz].to(self.device, non_blocking=nb),
-                        p_tok[s : s + mb_sz].to(self.device, non_blocking=nb),
-                        p_mask[s : s + mb_sz].to(self.device, non_blocking=nb),
+                        p_obs[s : s + old_chunk].to(self.device, non_blocking=nb),
+                        p_tok[s : s + old_chunk].to(self.device, non_blocking=nb),
+                        p_mask[s : s + old_chunk].to(self.device, non_blocking=nb),
                     )
                 old_logits.append(o_old["logits"].detach().to("cpu", dtype=torch.float32))
             old_logits_all = torch.cat(old_logits, dim=0)
 
         tot_loss = 0.0
         n_b = 0
-        micro_bsz = max(1, int(self.cfg.ppg_micro_bsz))
         for _ in range(max(1, epochs)):
             perm = torch.randperm(n_tot)
             for s in range(0, n_tot, mb_sz):
@@ -1026,8 +1027,10 @@ class RetaimTrainer:
         b_rms = meta.get("baseline_trunk_rms")
         self.gate.baseline_trunk_rms = float(b_rms) if b_rms is not None else None
         start_update = int(meta.get("update", 0))
-        # Resalt env seed on resume so continued training draws fresh games immediately.
+        self.deferred_mc = DeferredMcBuffer(num_streams=2 * self.cfg.num_envs)
+        # Resalt RNG & env seed on resume so continued training draws fresh games immediately.
         resume_seed = (self.cfg.seed ^ (start_update * 0x9E37_79B9)) & 0xFFFF_FFFF_FFFF_FFFF
+        torch.manual_seed(int(resume_seed & 0x7FFF_FFFF))
         self.env = _native.PyPokeBatchEnv(self.cfg.num_envs, resume_seed, self.cfg.max_turns, 1.0)
         self.env.observe_into_ptrs(
             self._obs_cpu.data_ptr(),
@@ -1099,7 +1102,9 @@ def main() -> None:
     ap.add_argument("--rollout-len", type=int, default=None)
     ap.add_argument("--ppg-every", type=int, default=None)
     ap.add_argument("--d-model", type=int, default=None)
+    ap.add_argument("--n-heads", type=int, default=None)
     ap.add_argument("--n-layers", type=int, default=None)
+    ap.add_argument("--ppg-micro-bsz", type=int, default=None)
     ap.add_argument("--save-every", type=int, default=None)
     ap.add_argument("--eval-every", type=int, default=None)
     ap.add_argument("--eval-games", type=int, default=None)
@@ -1118,7 +1123,9 @@ def main() -> None:
         ("rollout_len", "rollout_len"),
         ("ppg_every", "ppg_every"),
         ("d_model", "d_model"),
+        ("n_heads", "n_heads"),
         ("n_layers", "n_layers"),
+        ("ppg_micro_bsz", "ppg_micro_bsz"),
         ("save_every", "save_every"),
         ("eval_every", "eval_every"),
         ("eval_games", "eval_games"),

@@ -19,7 +19,7 @@ use retaim_sdk_core::{
     BatchEnv, Determinizer, GameKernel, ObserverEncoder, SimTargetInputs, SimTargetOutputs,
     SplitMix64, StepBuffers, compute_simultaneous_gae_z_targets, hl_gauss_targets_into,
 };
-use retaim_sdk_search::{SimStep, SmMctsConfig, SmWorldSearch};
+use retaim_sdk_search::{SimStep, SmMctsConfig, SmSoIsmcts, SmWorldSearch};
 
 #[inline]
 fn checked_mul_usize(a: usize, b: usize, name: &str) -> PyResult<usize> {
@@ -370,6 +370,7 @@ struct EvalSlot {
     learner_seat: u8,
     rng: u64,
     done: bool,
+    truncated: bool,
     score: f32,
 }
 
@@ -377,6 +378,8 @@ fn auto_advance_eval_slot(kernel: &PokeKernel, slot: &mut EvalSlot, scratch: &mu
     for _ in 0..32 {
         if kernel.is_terminal(&slot.state) {
             slot.done = true;
+            slot.truncated =
+                slot.state.inner.battle_is_over() == 0.0 && slot.state.turn >= slot.state.max_turns;
             slot.score = kernel.terminal_value(&slot.state, slot.learner_seat);
             return;
         }
@@ -397,6 +400,8 @@ fn auto_advance_eval_slot(kernel: &PokeKernel, slot: &mut EvalSlot, scratch: &mu
     }
     if kernel.is_terminal(&slot.state) {
         slot.done = true;
+        slot.truncated =
+            slot.state.inner.battle_is_over() == 0.0 && slot.state.turn >= slot.state.max_turns;
         slot.score = kernel.terminal_value(&slot.state, slot.learner_seat);
     }
 }
@@ -451,6 +456,7 @@ impl PyPokeVsBaselineEnv {
                     learner_seat: mirror as u8,
                     rng: SplitMix64::mix(team_seed ^ 0xA5A5_5A5A_u64, slot_idx as u64),
                     done: false,
+                    truncated: false,
                     score: 0.0,
                 };
                 auto_advance_eval_slot(&kernel, &mut s, &mut scratch);
@@ -595,13 +601,19 @@ impl PyPokeVsBaselineEnv {
         let turns = self.slots.iter().map(|s| s.state.turn).collect();
         (scores, turns)
     }
+
+    pub fn truncated_flags(&self) -> Vec<bool> {
+        self.slots.iter().map(|s| s.truncated).collect()
+    }
 }
 
 struct SearchSlot {
     eval: EvalSlot,
+    search_rng: u64,
     forced_learner_action: Option<usize>,
     trees: Vec<SmWorldSearch<PokeState>>,
     completed_sims: Vec<usize>,
+    pending_worlds: Vec<(usize, usize)>,
 }
 
 /// Wave-batched paired-mirror evaluation harness for `NN + SM-SO-ISMCTS`
@@ -613,11 +625,13 @@ pub struct PyPokeSmSearchEvalEnv {
     baseline: Option<Baseline>, // `None` means `"raw_nn"`.
     search_worlds: usize,
     sims_per_world: usize,
+    use_det_critic: bool,
     mcts_cfg: SmMctsConfig,
     slots: Vec<SearchSlot>,
-    pending_evals: Vec<(usize, usize)>,
+    pending_eval_count: usize,
     obs_dim: usize,
     num_tokens: usize,
+    priv_dim: usize,
     action_dim: usize,
 }
 
@@ -628,8 +642,10 @@ impl PyPokeSmSearchEvalEnv {
         num_games,
         baseline,
         search_worlds=8,
-        sims_per_world=32,
+        sims_per_world=64,
         c_puct=1.5,
+        exp3_c=2.0,
+        use_det_critic=false,
         baseline_worlds=4,
         baseline_iters=1000,
         seed=42,
@@ -642,6 +658,8 @@ impl PyPokeSmSearchEvalEnv {
         search_worlds: usize,
         sims_per_world: usize,
         c_puct: f32,
+        exp3_c: f32,
+        use_det_critic: bool,
         baseline_worlds: usize,
         baseline_iters: u32,
         seed: u64,
@@ -677,14 +695,17 @@ impl PyPokeSmSearchEvalEnv {
                     learner_seat: mirror as u8,
                     rng: SplitMix64::mix(team_seed ^ 0xA5A5_5A5A_u64, slot_idx as u64),
                     done: false,
+                    truncated: false,
                     score: 0.0,
                 };
                 auto_advance_eval_slot(&kernel, &mut eval, &mut scratch);
                 slots.push(SearchSlot {
                     eval,
+                    search_rng: SplitMix64::mix(team_seed ^ 0x55AA_AA55_u64, slot_idx as u64),
                     forced_learner_action: None,
                     trees: Vec::new(),
                     completed_sims: Vec::new(),
+                    pending_worlds: Vec::new(),
                 });
             }
         }
@@ -694,14 +715,17 @@ impl PyPokeSmSearchEvalEnv {
             baseline: baseline_opt,
             search_worlds: sw,
             sims_per_world,
+            use_det_critic,
             mcts_cfg: SmMctsConfig {
                 c_puct,
+                exp3_c,
                 ..Default::default()
             },
             slots,
-            pending_evals: Vec::new(),
+            pending_eval_count: 0,
             obs_dim: layout.obs_f32_dim(),
             num_tokens: layout.num_tokens(),
+            priv_dim: layout.priv_dim,
             action_dim: layout.action_dim,
         })
     }
@@ -716,7 +740,7 @@ impl PyPokeSmSearchEvalEnv {
     }
 
     pub fn begin_turn(&mut self, py: Python<'_>) -> usize {
-        self.pending_evals.clear();
+        self.pending_eval_count = 0;
         let kernel = &self.kernel;
         let sw = self.search_worlds;
         let act_dim = self.action_dim;
@@ -726,6 +750,7 @@ impl PyPokeSmSearchEvalEnv {
                 .map(|slot| {
                     slot.trees.clear();
                     slot.completed_sims.clear();
+                    slot.pending_worlds.clear();
                     slot.forced_learner_action = None;
                     if slot.eval.done {
                         return 0usize;
@@ -740,19 +765,22 @@ impl PyPokeSmSearchEvalEnv {
                     }
                     let det = PokeDeterminizer;
                     let mut particles = Vec::with_capacity(sw);
+                    // Separate `search_rng` preserves battle RNG CRN across `search_worlds`.
                     det.sample_particles(
                         kernel,
                         &slot.eval.state,
                         slot.eval.learner_seat,
                         None,
                         sw,
-                        &mut slot.eval.rng,
+                        &mut slot.search_rng,
                         &mut particles,
                     );
+                    slot.search_rng = SplitMix64::mix(slot.search_rng, 0x9E37_79B9_7F4A_7C15);
+                    let base_tree_seed = slot.search_rng;
                     slot.trees.reserve(particles.len());
                     slot.completed_sims.reserve(particles.len());
                     for (wi, p) in particles.into_iter().enumerate() {
-                        let seed = SplitMix64::mix(slot.eval.rng, wi as u64);
+                        let seed = SplitMix64::mix(base_tree_seed, wi as u64);
                         slot.trees.push(SmWorldSearch::new(p, act_dim, seed));
                         slot.completed_sims.push(0);
                     }
@@ -768,8 +796,9 @@ impl PyPokeSmSearchEvalEnv {
         obs_ptr: usize,
         tok_ptr: usize,
         mask_ptr: usize,
+        priv_ptr: usize,
     ) -> PyResult<usize> {
-        if !self.pending_evals.is_empty() {
+        if self.pending_eval_count > 0 {
             return Err(PyValueError::new_err(
                 "apply_eval_wave_ptrs must be called before preparing the next wave",
             ));
@@ -778,10 +807,24 @@ impl PyPokeSmSearchEvalEnv {
         let obs_len = checked_mul_usize(max_rows, self.obs_dim, "wave obs")?;
         let tok_len = checked_mul_usize(max_rows, self.num_tokens, "wave tok")?;
         let mask_len = checked_mul_usize(max_rows, self.action_dim, "wave mask")?;
+        let priv_len = if self.use_det_critic && self.priv_dim > 0 {
+            checked_mul_usize(max_rows, self.priv_dim, "wave priv")?
+        } else {
+            0
+        };
         let (obs_addr, obs_r) = checked_byte_range::<f32>(obs_ptr, obs_len, "obs")?;
         let (tok_addr, tok_r) = checked_byte_range::<i32>(tok_ptr, tok_len, "tok")?;
         let (mask_addr, mask_r) = checked_byte_range::<f32>(mask_ptr, mask_len, "mask")?;
-        check_disjoint_ranges(&[("obs", obs_r), ("tok", tok_r), ("mask", mask_r)], &[])?;
+        let (priv_addr, priv_r) = checked_byte_range::<f32>(priv_ptr, priv_len, "priv")?;
+        check_disjoint_ranges(
+            &[
+                ("obs", obs_r),
+                ("tok", tok_r),
+                ("mask", mask_r),
+                ("priv", priv_r),
+            ],
+            &[],
+        )?;
 
         let total_iters = 1usize.saturating_add(self.sims_per_world);
         let kernel = &self.kernel;
@@ -789,29 +832,49 @@ impl PyPokeSmSearchEvalEnv {
         let mcts_cfg = self.mcts_cfg;
         let obs_dim = self.obs_dim;
         let tok_dim = self.num_tokens;
+        let priv_dim = self.priv_dim;
         let act_dim = self.action_dim;
+        let encode_priv = self.use_det_critic && priv_dim > 0;
 
-        let mut pending = Vec::new();
+        let mut eval_count = 0usize;
         py.detach(|| {
-            for (gi, slot) in self.slots.iter_mut().enumerate() {
-                if slot.eval.done || slot.forced_learner_action.is_some() {
-                    continue;
-                }
-                for wi in 0..slot.trees.len() {
-                    while slot.completed_sims[wi] < total_iters {
-                        match slot.trees[wi].begin_sim(kernel, &mcts_cfg) {
-                            SimStep::Terminal(_) => {
-                                slot.completed_sims[wi] += 1;
-                            }
-                            SimStep::NeedsEval => {
-                                pending.push((gi, wi));
-                                break;
+            // Step 1: Run `begin_sim` across all trees in parallel via Rayon.
+            let per_slot_pending: Vec<Vec<usize>> = self
+                .slots
+                .par_iter_mut()
+                .map(|slot| {
+                    slot.pending_worlds.clear();
+                    if slot.eval.done || slot.forced_learner_action.is_some() {
+                        return Vec::new();
+                    }
+                    let mut local = Vec::new();
+                    for wi in 0..slot.trees.len() {
+                        while slot.completed_sims[wi] < total_iters {
+                            match slot.trees[wi].begin_sim(kernel, &mcts_cfg) {
+                                SimStep::Terminal(_) => {
+                                    slot.completed_sims[wi] += 1;
+                                }
+                                SimStep::NeedsEval => {
+                                    local.push(wi);
+                                    break;
+                                }
                             }
                         }
                     }
+                    local
+                })
+                .collect();
+
+            let mut flat_pending: Vec<(usize, usize)> = Vec::new();
+            for (gi, wis) in per_slot_pending.into_iter().enumerate() {
+                for wi in wis {
+                    let eval_idx = flat_pending.len();
+                    self.slots[gi].pending_worlds.push((wi, eval_idx));
+                    flat_pending.push((gi, wi));
                 }
             }
-            let n_rows = pending.len() * 2;
+            eval_count = flat_pending.len();
+            let n_rows = eval_count * 2;
             if n_rows > 0 {
                 // SAFETY: Validated non-null, aligned, disjoint pointers covering `max_rows >= n_rows`.
                 let obs_all = unsafe {
@@ -824,66 +887,110 @@ impl PyPokeSmSearchEvalEnv {
                     std::slice::from_raw_parts_mut(mask_addr as *mut f32, n_rows * act_dim)
                 };
                 let slots_ref = &self.slots;
-                pending
-                    .par_iter()
-                    .zip(obs_all.par_chunks_exact_mut(2 * obs_dim))
-                    .zip(tok_all.par_chunks_exact_mut(2 * tok_dim))
-                    .zip(mask_all.par_chunks_exact_mut(2 * act_dim))
-                    .for_each(|((((gi, wi), ob_pair), tk_pair), mk_pair)| {
-                        let leaf = slots_ref[*gi].trees[*wi]
-                            .pending_leaf_state()
-                            .expect("pending_leaf must be present");
-                        for seat in 0..2usize {
-                            encoder.encode_public(
-                                kernel,
-                                leaf,
-                                seat as u8,
-                                &mut ob_pair[seat * obs_dim..(seat + 1) * obs_dim],
-                                &mut tk_pair[seat * tok_dim..(seat + 1) * tok_dim],
-                                &mut mk_pair[seat * act_dim..(seat + 1) * act_dim],
-                            );
-                        }
-                    });
+                if encode_priv {
+                    let priv_all = unsafe {
+                        std::slice::from_raw_parts_mut(priv_addr as *mut f32, n_rows * priv_dim)
+                    };
+                    flat_pending
+                        .par_iter()
+                        .zip(obs_all.par_chunks_exact_mut(2 * obs_dim))
+                        .zip(tok_all.par_chunks_exact_mut(2 * tok_dim))
+                        .zip(mask_all.par_chunks_exact_mut(2 * act_dim))
+                        .zip(priv_all.par_chunks_exact_mut(2 * priv_dim))
+                        .for_each(|(((((gi, wi), ob_pair), tk_pair), mk_pair), pv_pair)| {
+                            let leaf = slots_ref[*gi].trees[*wi]
+                                .pending_leaf_state()
+                                .expect("pending_leaf must be present");
+                            for seat in 0..2usize {
+                                encoder.encode_public(
+                                    kernel,
+                                    leaf,
+                                    seat as u8,
+                                    &mut ob_pair[seat * obs_dim..(seat + 1) * obs_dim],
+                                    &mut tk_pair[seat * tok_dim..(seat + 1) * tok_dim],
+                                    &mut mk_pair[seat * act_dim..(seat + 1) * act_dim],
+                                );
+                                encoder.encode_privileged(
+                                    kernel,
+                                    leaf,
+                                    seat as u8,
+                                    &mut pv_pair[seat * priv_dim..(seat + 1) * priv_dim],
+                                );
+                            }
+                        });
+                } else {
+                    flat_pending
+                        .par_iter()
+                        .zip(obs_all.par_chunks_exact_mut(2 * obs_dim))
+                        .zip(tok_all.par_chunks_exact_mut(2 * tok_dim))
+                        .zip(mask_all.par_chunks_exact_mut(2 * act_dim))
+                        .for_each(|((((gi, wi), ob_pair), tk_pair), mk_pair)| {
+                            let leaf = slots_ref[*gi].trees[*wi]
+                                .pending_leaf_state()
+                                .expect("pending_leaf must be present");
+                            for seat in 0..2usize {
+                                encoder.encode_public(
+                                    kernel,
+                                    leaf,
+                                    seat as u8,
+                                    &mut ob_pair[seat * obs_dim..(seat + 1) * obs_dim],
+                                    &mut tk_pair[seat * tok_dim..(seat + 1) * tok_dim],
+                                    &mut mk_pair[seat * act_dim..(seat + 1) * act_dim],
+                                );
+                            }
+                        });
+                }
             }
         });
-        let n_rows = pending.len() * 2;
-        self.pending_evals = pending;
-        Ok(n_rows)
+        self.pending_eval_count = eval_count;
+        Ok(eval_count * 2)
     }
 
     pub fn apply_eval_wave_ptrs(
         &mut self,
         py: Python<'_>,
         logits_ptr: usize,
-        v_pub_ptr: usize,
+        values_ptr: usize,
     ) -> PyResult<()> {
-        let k = self.pending_evals.len();
+        let k = self.pending_eval_count;
         if k == 0 {
             return Ok(());
         }
-        let n_rows = checked_mul_usize(k, 2, "2 * pending_evals")?;
+        let n_rows = checked_mul_usize(k, 2, "2 * pending_eval_count")?;
         let logits_len = checked_mul_usize(n_rows, self.action_dim, "wave logits")?;
         let (logits_addr, _) = checked_byte_range::<f32>(logits_ptr, logits_len, "logits")?;
-        let (v_addr, _) = checked_byte_range::<f32>(v_pub_ptr, n_rows, "v_pub")?;
+        let (v_addr, _) = checked_byte_range::<f32>(values_ptr, n_rows, "values")?;
         let act_dim = self.action_dim;
-        let pending = std::mem::take(&mut self.pending_evals);
+        let use_det_critic = self.use_det_critic;
         let kernel = &self.kernel;
 
         py.detach(|| {
             // SAFETY: Validated non-null, aligned read-only buffers live for this call.
             let logits =
                 unsafe { std::slice::from_raw_parts(logits_addr as *const f32, logits_len) };
-            let v_pub = unsafe { std::slice::from_raw_parts(v_addr as *const f32, n_rows) };
-            for (idx, (gi, wi)) in pending.into_iter().enumerate() {
-                let r0 = idx * 2;
-                let r1 = r0 + 1;
-                let p0 = &logits[r0 * act_dim..(r0 + 1) * act_dim];
-                let p1 = &logits[r1 * act_dim..(r1 + 1) * act_dim];
-                let v0 = 0.5 * (v_pub[r0] - v_pub[r1]);
-                self.slots[gi].trees[wi].finish_eval(kernel, p0, p1, v0);
-                self.slots[gi].completed_sims[wi] += 1;
-            }
+            let values = unsafe { std::slice::from_raw_parts(v_addr as *const f32, n_rows) };
+            // Expand and backprop all pending world leaves in parallel across Rayon cores.
+            self.slots.par_iter_mut().for_each(|slot| {
+                for (wi, eval_idx) in slot.pending_worlds.drain(..) {
+                    let r0 = eval_idx * 2;
+                    let r1 = r0 + 1;
+                    let p0 = &logits[r0 * act_dim..(r0 + 1) * act_dim];
+                    let p1 = &logits[r1 * act_dim..(r1 + 1) * act_dim];
+                    let v0 = if use_det_critic {
+                        // Both views observe the complete concrete particle (zero revelation jump).
+                        0.5 * (values[r0] - values[r1])
+                    } else if slot.eval.learner_seat == 0 {
+                        // Strictly observer-perspective public value (zero learner self-revelation bias).
+                        values[r0]
+                    } else {
+                        -values[r1]
+                    };
+                    slot.trees[wi].finish_eval(kernel, p0, p1, v0);
+                    slot.completed_sims[wi] += 1;
+                }
+            });
         });
+        self.pending_eval_count = 0;
         Ok(())
     }
 
@@ -959,7 +1066,7 @@ impl PyPokeSmSearchEvalEnv {
     }
 
     pub fn finish_turn(&mut self, py: Python<'_>, opp_actions_ptr: usize) -> PyResult<usize> {
-        if !self.pending_evals.is_empty() {
+        if self.pending_eval_count > 0 {
             return Err(PyValueError::new_err(
                 "apply_eval_wave_ptrs must be called before finish_turn",
             ));
@@ -994,39 +1101,11 @@ impl PyPokeSmSearchEvalEnv {
                     } else {
                         let mut mask = vec![0.0f32; act_dim];
                         kernel.legal_mask_into(&slot.eval.state, slot.eval.learner_seat, &mut mask);
-                        let mut pooled = vec![0.0f32; act_dim];
-                        let mut wp = vec![0.0f32; act_dim];
-                        let mut q_sum = vec![0.0f32; act_dim];
-                        let mut q_cnt = vec![0u32; act_dim];
-                        for tree in &slot.trees {
-                            tree.root_visit_probs(slot.eval.learner_seat, act_dim, &mut wp);
-                            for a in 0..act_dim {
-                                pooled[a] += wp[a];
-                                let q = tree.root_edge_q(slot.eval.learner_seat, a);
-                                if q.is_finite() {
-                                    q_sum[a] += q;
-                                    q_cnt[a] += 1;
-                                }
-                            }
-                        }
-                        let mut best_a = mask.iter().position(|&v| v > 0.5).unwrap_or(0);
-                        let mut best_p = f32::NEG_INFINITY;
-                        let mut best_q = f32::NEG_INFINITY;
-                        for (a, &p) in pooled.iter().enumerate() {
-                            if mask[a] <= 0.5 {
-                                continue;
-                            }
-                            let mq = if q_cnt[a] > 0 {
-                                q_sum[a] / (q_cnt[a] as f32)
-                            } else {
-                                f32::NEG_INFINITY
-                            };
-                            if p > best_p + 1e-6 || ((p - best_p).abs() <= 1e-6 && mq > best_q) {
-                                best_p = p;
-                                best_q = mq;
-                                best_a = a;
-                            }
-                        }
+                        let (best_a, _, _) = SmSoIsmcts::select_from_roots(
+                            &slot.trees,
+                            slot.eval.learner_seat,
+                            &mask,
+                        );
                         best_a
                     };
                     slot.trees.clear();
@@ -1067,6 +1146,10 @@ impl PyPokeSmSearchEvalEnv {
         let scores = self.slots.iter().map(|s| s.eval.score).collect();
         let turns = self.slots.iter().map(|s| s.eval.state.turn).collect();
         (scores, turns)
+    }
+
+    pub fn truncated_flags(&self) -> Vec<bool> {
+        self.slots.iter().map(|s| s.eval.truncated).collect()
     }
 }
 
