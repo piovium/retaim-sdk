@@ -102,9 +102,10 @@ fn compute_outcome_key<G: GameKernel>(game: &G, state: &G::State, scratch: &mut 
     let mut h = 0xcbf2_9ce4_8422_2325u64;
     let active = game.active_actors(state);
     fnv_mix(&mut h, active as u64);
-    fnv_mix(&mut h, game.public_infoset_hash(state, 0).unwrap_or(0));
-    fnv_mix(&mut h, game.public_infoset_hash(state, 1).unwrap_or(0));
     let n_players = game.num_players().min(2);
+    for seat in 0..n_players {
+        fnv_mix(&mut h, game.public_infoset_hash(state, seat).unwrap_or(0));
+    }
     for seat in 0..n_players {
         fnv_mix(&mut h, 0xA0 + seat as u64);
         if (active & (1 << seat)) != 0 {
