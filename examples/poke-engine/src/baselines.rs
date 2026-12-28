@@ -92,19 +92,30 @@ pub fn pick_action(
             let det = PokeDeterminizer;
             let mut parts = Vec::with_capacity(worlds);
             det.sample_particles(kernel, state, seat, None, worlds, rng, &mut parts);
-            let mut scores: HashMap<usize, f64> = HashMap::new();
+            let mut sums: HashMap<usize, f64> = HashMap::new();
+            let mut counts: HashMap<usize, u32> = HashMap::new();
+            let mut per_world: HashMap<usize, f64> = HashMap::new();
             for w in &parts {
-                score_1ply_on_state(&w.inner, seat, &mut scores);
+                per_world.clear();
+                score_1ply_on_state(&w.inner, seat, &mut per_world);
+                for (slot, sc) in per_world.drain() {
+                    *sums.entry(slot).or_insert(0.0) += sc;
+                    *counts.entry(slot).or_insert(0) += 1;
+                }
             }
             own_opts
                 .iter()
                 .map(|&m| choice_to_slot(m))
                 .max_by(|a, b| {
-                    scores
+                    let mean_a = counts
                         .get(a)
-                        .copied()
-                        .unwrap_or(f64::NEG_INFINITY)
-                        .total_cmp(&scores.get(b).copied().unwrap_or(f64::NEG_INFINITY))
+                        .map(|&c| sums.get(a).copied().unwrap_or(0.0) / (c.max(1) as f64))
+                        .unwrap_or(f64::NEG_INFINITY);
+                    let mean_b = counts
+                        .get(b)
+                        .map(|&c| sums.get(b).copied().unwrap_or(0.0) / (c.max(1) as f64))
+                        .unwrap_or(f64::NEG_INFINITY);
+                    mean_a.total_cmp(&mean_b)
                 })
                 .unwrap_or(14)
         }

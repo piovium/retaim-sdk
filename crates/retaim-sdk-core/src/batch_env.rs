@@ -205,14 +205,15 @@ impl<G: GameKernel, S: MatchSpawner<G>, E: ObserverEncoder<G>> BatchEnv<G, S, E>
         rng: &mut u64,
         max_steps: usize,
         scratch_mask: &mut [f32],
-    ) {
+    ) -> bool {
+        let mut truncated = false;
         for _ in 0..max_steps {
             if game.is_terminal(state) {
-                return;
+                return truncated;
             }
             let active = game.active_actors(state);
             if active == 0 {
-                return;
+                return truncated;
             }
             let mut chosen = [0usize; 2];
             let mut any_choice = false;
@@ -228,10 +229,11 @@ impl<G: GameKernel, S: MatchSpawner<G>, E: ObserverEncoder<G>> BatchEnv<G, S, E>
                 chosen[seat as usize] = scratch_mask.iter().position(|&v| v > 0.5).unwrap_or(0);
             }
             if any_choice {
-                return;
+                return truncated;
             }
-            game.step_joint(state, chosen, rng);
+            truncated |= game.step_joint(state, chosen, rng).truncated;
         }
+        truncated
     }
 
     /// Write current observations for all slots into `buf` without advancing state.
@@ -341,7 +343,7 @@ impl<G: GameKernel, S: MatchSpawner<G>, E: ObserverEncoder<G>> BatchEnv<G, S, E>
         let mut was_truncated = info.truncated;
 
         // Reuse `mask_s[..act_dim]` as scratch before `encode_slot` overwrites all of `mask_s`.
-        Self::auto_advance_forced(
+        was_truncated |= Self::auto_advance_forced(
             game,
             &mut slot.state,
             &mut slot.rng,

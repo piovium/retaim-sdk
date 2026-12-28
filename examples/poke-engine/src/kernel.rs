@@ -11,7 +11,7 @@
 
 use std::sync::Arc;
 
-use poke_engine::choices::Choices;
+use poke_engine::choices::{Choices, MoveCategory};
 use poke_engine::engine::abilities::Abilities;
 use poke_engine::engine::generate_instructions::generate_instructions_from_move_pair;
 use poke_engine::engine::state::{MoveChoice, PokemonVolatileStatus};
@@ -166,11 +166,21 @@ impl PokeState {
         };
         inner.side_one.pokemon.pkmn = s1_team;
         inner.side_two.pokemon.pkmn = s2_team;
+        let mut evidence = [SideEvidence::new_initial(), SideEvidence::new_initial()];
+        // Turn-0 publicly observable Magnet Pull trapping vs Steel lead.
+        let s1_act = inner.side_one.get_active_immutable();
+        let s2_act = inner.side_two.get_active_immutable();
+        if s1_act.ability == Abilities::MAGNETPULL && s2_act.has_type(&PokemonType::STEEL) {
+            evidence[0].revealed_ability[0] = Some(Abilities::MAGNETPULL);
+        }
+        if s2_act.ability == Abilities::MAGNETPULL && s1_act.has_type(&PokemonType::STEEL) {
+            evidence[1].revealed_ability[0] = Some(Abilities::MAGNETPULL);
+        }
         Self {
             inner,
             turn: 0,
             max_turns,
-            evidence: [SideEvidence::new_initial(), SideEvidence::new_initial()],
+            evidence,
         }
     }
 }
@@ -194,38 +204,123 @@ fn side_ref_to_seat(sr: SideReference) -> usize {
     }
 }
 
-fn record_executed_instructions(state: &mut PokeState, instructions: &[Instruction]) {
-    let mut cur_active = [
-        pkmn_idx_to_usize(state.inner.side_one.active_index),
-        pkmn_idx_to_usize(state.inner.side_two.active_index),
-    ];
-    let mut cur_status = [
-        state.inner.side_one.pokemon.pkmn[cur_active[0]].status,
-        state.inner.side_two.pokemon.pkmn[cur_active[1]].status,
-    ];
-    let mut flinched = [false; 2];
-    let mut paused_by_pivot = [false; 2];
-    for ins in instructions {
-        match ins {
-            Instruction::ApplyVolatileStatus(a)
-                if a.volatile_status == PokemonVolatileStatus::FLINCH =>
-            {
-                flinched[side_ref_to_seat(a.side_ref)] = true;
-            }
-            Instruction::SetSideOneMoveSecondSwitchOutMove(_) => paused_by_pivot[0] = true,
-            Instruction::SetSideTwoMoveSecondSwitchOutMove(_) => paused_by_pivot[1] = true,
-            _ => {}
-        }
-    }
+struct PreStepSnapshot {
+    pre_active: [usize; 2],
+    pre_status: [PokemonStatus; 2],
+    pre_confused: [bool; 2],
+    pre_taunted: [bool; 2],
+    pre_healblocked: [bool; 2],
+    submitted_switch: [bool; 2],
+    submitted_move: [Option<(PokemonMoveIndex, Choices, MoveCategory, bool)>; 2],
+}
 
-    // Walk instructions strictly against pre-apply state, suppressing moves cancelled by
-    // sleep (except Sleep Talk), freeze, flinch, or faster pivot pauses.
+fn snapshot_pre_step(state: &PokeState, actions: [MoveChoice; 2]) -> PreStepSnapshot {
+    let mut pre_active = [0usize; 2];
+    let mut pre_status = [PokemonStatus::NONE; 2];
+    let mut pre_confused = [false; 2];
+    let mut pre_taunted = [false; 2];
+    let mut pre_healblocked = [false; 2];
+    let mut submitted_switch = [false; 2];
+    let mut submitted_move = [None; 2];
+    for seat in 0..2usize {
+        let side = if seat == 0 {
+            &state.inner.side_one
+        } else {
+            &state.inner.side_two
+        };
+        let active_i = pkmn_idx_to_usize(side.active_index);
+        let active = &side.pokemon.pkmn[active_i];
+        pre_active[seat] = active_i;
+        pre_status[seat] = active.status;
+        pre_confused[seat] = side
+            .volatile_statuses
+            .contains(&PokemonVolatileStatus::CONFUSION);
+        pre_taunted[seat] = side
+            .volatile_statuses
+            .contains(&PokemonVolatileStatus::TAUNT);
+        pre_healblocked[seat] = side
+            .volatile_statuses
+            .contains(&PokemonVolatileStatus::HEALBLOCK);
+        submitted_switch[seat] = matches!(actions[seat], MoveChoice::Switch(_));
+        submitted_move[seat] = match actions[seat] {
+            MoveChoice::Move(mi) | MoveChoice::MoveTera(mi) | MoveChoice::MoveMega(mi) => {
+                let mv = &active.moves[&mi];
+                if mv.id != Choices::NONE {
+                    Some((mi, mv.id, mv.choice.category, mv.choice.flags.heal))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+    }
+    PreStepSnapshot {
+        pre_active,
+        pre_status,
+        pre_confused,
+        pre_taunted,
+        pre_healblocked,
+        submitted_switch,
+        submitted_move,
+    }
+}
+
+struct WalkFlags {
+    flinched: [bool; 2],
+    paused_by_pivot: [bool; 2],
+    woke_up: [bool; 2],
+    thawed: [bool; 2],
+    taunted_before_act: [bool; 2],
+    healblocked_before_act: [bool; 2],
+    ko_before_act: [bool; 2],
+    phased_before_act: [bool; 2],
+    seat_acted_signal: [bool; 2],
+    saw_last_used_move: [bool; 2],
+}
+
+fn scan_instructions_pre_apply(
+    state: &mut PokeState,
+    snap: &PreStepSnapshot,
+    instructions: &[Instruction],
+) -> WalkFlags {
+    let mut cur_active = snap.pre_active;
+    let mut cur_hp = [
+        state.inner.side_one.pokemon.pkmn[cur_active[0]].hp,
+        state.inner.side_two.pokemon.pkmn[cur_active[1]].hp,
+    ];
+    let mut cur_dd = [
+        state.inner.side_one.damage_dealt.damage,
+        state.inner.side_two.damage_dealt.damage,
+    ];
+    let mut flags = WalkFlags {
+        flinched: [false; 2],
+        paused_by_pivot: [false; 2],
+        woke_up: [false; 2],
+        thawed: [false; 2],
+        taunted_before_act: snap.pre_taunted,
+        healblocked_before_act: snap.pre_healblocked,
+        ko_before_act: [false; 2],
+        phased_before_act: [false; 2],
+        seat_acted_signal: [false; 2],
+        saw_last_used_move: [false; 2],
+    };
+
     for ins in instructions {
         match ins {
-            Instruction::ChangeStatus(cs) => {
-                let seat = side_ref_to_seat(cs.side_ref);
-                if pkmn_idx_to_usize(cs.pokemon_index) == cur_active[seat] {
-                    cur_status[seat] = cs.new_status;
+            Instruction::SetSideOneMoveSecondSwitchOutMove(s) => {
+                if s.new_choice != Choices::NONE {
+                    flags.paused_by_pivot[0] = true;
+                }
+                if snap.submitted_move[1].is_some() {
+                    flags.seat_acted_signal[1] = true;
+                }
+            }
+            Instruction::SetSideTwoMoveSecondSwitchOutMove(s) => {
+                if s.new_choice != Choices::NONE {
+                    flags.paused_by_pivot[1] = true;
+                }
+                if snap.submitted_move[0].is_some() {
+                    flags.seat_acted_signal[0] = true;
                 }
             }
             Instruction::Switch(s) => {
@@ -238,9 +333,15 @@ fn record_executed_instructions(state: &mut PokeState, instructions: &[Instructi
                 };
                 state.evidence[seat].revealed_party_mask |= 1 << next_i;
                 state.evidence[seat].last_public_action = PublicLastAction::Switch(s.next_index);
+                if !snap.submitted_switch[seat]
+                    && !flags.saw_last_used_move[seat]
+                    && !flags.seat_acted_signal[seat]
+                {
+                    flags.phased_before_act[seat] = true;
+                }
                 cur_active[seat] = next_i;
-                cur_status[seat] = side.pokemon.pkmn[next_i].status;
-                flinched[seat] = false;
+                cur_hp[seat] = side.pokemon.pkmn[next_i].hp;
+                flags.flinched[seat] = false;
             }
             Instruction::ToggleTerastallized(t) => {
                 let seat = side_ref_to_seat(t.side_ref);
@@ -254,29 +355,139 @@ fn record_executed_instructions(state: &mut PokeState, instructions: &[Instructi
                 state.evidence[seat].revealed_party_mask |= 1 << slot;
                 state.evidence[seat].revealed_tera[slot] = Some(tera_t);
             }
+            Instruction::ChangeStatus(cs) => {
+                let seat = side_ref_to_seat(cs.side_ref);
+                if pkmn_idx_to_usize(cs.pokemon_index) == cur_active[seat] {
+                    if cs.old_status == PokemonStatus::SLEEP && cs.new_status == PokemonStatus::NONE
+                    {
+                        flags.woke_up[seat] = true;
+                    }
+                    if cs.old_status == PokemonStatus::FREEZE
+                        && cs.new_status == PokemonStatus::NONE
+                    {
+                        flags.thawed[seat] = true;
+                    }
+                }
+                if cs.new_status != PokemonStatus::NONE && snap.submitted_move[1 - seat].is_some() {
+                    flags.seat_acted_signal[1 - seat] = true;
+                }
+            }
+            Instruction::ApplyVolatileStatus(a) => {
+                let target = side_ref_to_seat(a.side_ref);
+                if a.volatile_status == PokemonVolatileStatus::FLINCH {
+                    flags.flinched[target] = true;
+                }
+                if a.volatile_status == PokemonVolatileStatus::TAUNT
+                    && !flags.saw_last_used_move[target]
+                    && !flags.seat_acted_signal[target]
+                {
+                    flags.taunted_before_act[target] = true;
+                }
+                if a.volatile_status == PokemonVolatileStatus::HEALBLOCK
+                    && !flags.saw_last_used_move[target]
+                    && !flags.seat_acted_signal[target]
+                {
+                    flags.healblocked_before_act[target] = true;
+                }
+                if matches!(
+                    a.volatile_status,
+                    PokemonVolatileStatus::SUBSTITUTE | PokemonVolatileStatus::PROTECT
+                ) && snap.submitted_move[target].is_some()
+                {
+                    flags.seat_acted_signal[target] = true;
+                } else if a.volatile_status != PokemonVolatileStatus::CONFUSION
+                    && snap.submitted_move[1 - target].is_some()
+                {
+                    flags.seat_acted_signal[1 - target] = true;
+                }
+            }
+            Instruction::ChangeDamageDealtDamage(cd) => {
+                let seat = side_ref_to_seat(cd.side_ref);
+                cur_dd[seat] = cur_dd[seat].saturating_add(cd.damage_change);
+                if cur_dd[seat] > 0 && snap.submitted_move[seat].is_some() {
+                    flags.seat_acted_signal[seat] = true;
+                }
+            }
+            Instruction::DamageSubstitute(d) => {
+                let target = side_ref_to_seat(d.side_ref);
+                if snap.submitted_move[1 - target].is_some() {
+                    flags.seat_acted_signal[1 - target] = true;
+                }
+            }
+            Instruction::Damage(d) => {
+                let target = side_ref_to_seat(d.side_ref);
+                cur_hp[target] = cur_hp[target].saturating_sub(d.damage_amount);
+                if cur_hp[target] <= 0
+                    && !flags.saw_last_used_move[target]
+                    && !flags.seat_acted_signal[target]
+                    && snap.submitted_move[1 - target].is_some()
+                {
+                    flags.ko_before_act[target] = true;
+                }
+            }
+            Instruction::Boost(b) => {
+                let seat = side_ref_to_seat(b.side_ref);
+                if snap.submitted_move[seat].is_some() {
+                    flags.seat_acted_signal[seat] = true;
+                }
+            }
+            Instruction::Heal(h) => {
+                let seat = side_ref_to_seat(h.side_ref);
+                if let Some((_, _, _, is_heal)) = snap.submitted_move[seat]
+                    && is_heal
+                {
+                    flags.seat_acted_signal[seat] = true;
+                }
+            }
+            Instruction::ChangeSideCondition(sc) => {
+                let target = side_ref_to_seat(sc.side_ref);
+                if snap.submitted_move[target].is_some() && sc.amount < 0 {
+                    flags.seat_acted_signal[target] = true;
+                } else if snap.submitted_move[1 - target].is_some() && sc.amount > 0 {
+                    flags.seat_acted_signal[1 - target] = true;
+                } else if snap.submitted_move[target].is_some() {
+                    flags.seat_acted_signal[target] = true;
+                }
+            }
+            Instruction::ChangeWeather(_)
+            | Instruction::ChangeTerrain(_)
+            | Instruction::ToggleTrickRoom(_) => {
+                // Attribute field changes to any acting seat submitting a Status move.
+                for seat in 0..2usize {
+                    if let Some((_, _, MoveCategory::Status, _)) = snap.submitted_move[seat] {
+                        flags.seat_acted_signal[seat] = true;
+                    }
+                }
+            }
+            Instruction::ToggleBatonPassing(t) => {
+                let seat = side_ref_to_seat(t.side_ref);
+                if snap.submitted_move[seat].is_some() {
+                    flags.seat_acted_signal[seat] = true;
+                }
+            }
+            Instruction::ToggleShedTailing(t) => {
+                let seat = side_ref_to_seat(t.side_ref);
+                if snap.submitted_move[seat].is_some() {
+                    flags.seat_acted_signal[seat] = true;
+                }
+            }
+            Instruction::SetFutureSight(fs) => {
+                let seat = side_ref_to_seat(fs.side_ref);
+                if snap.submitted_move[seat].is_some() {
+                    flags.seat_acted_signal[seat] = true;
+                }
+            }
+            Instruction::ChangeItem(ci) => {
+                let target = side_ref_to_seat(ci.side_ref);
+                if snap.submitted_move[1 - target].is_some() {
+                    flags.seat_acted_signal[1 - target] = true;
+                }
+            }
             Instruction::SetLastUsedMove(lm) => {
                 let seat = side_ref_to_seat(lm.side_ref);
                 match lm.last_used_move {
-                    LastUsedMove::Move(mi) => {
-                        let slot = cur_active[seat];
-                        let side = if seat == 0 {
-                            &state.inner.side_one
-                        } else {
-                            &state.inner.side_two
-                        };
-                        let ch = side.pokemon.pkmn[slot].moves[&mi].id;
-                        let blocked_sleep =
-                            cur_status[seat] == PokemonStatus::SLEEP && ch != Choices::SLEEPTALK;
-                        let blocked_freeze = cur_status[seat] == PokemonStatus::FREEZE;
-                        if ch != Choices::NONE
-                            && !blocked_sleep
-                            && !blocked_freeze
-                            && !flinched[seat]
-                            && !paused_by_pivot[seat]
-                        {
-                            state.evidence[seat].record_move(slot, ch, None);
-                            state.evidence[seat].last_public_action = PublicLastAction::Move(ch);
-                        }
+                    LastUsedMove::Move(_) => {
+                        flags.saw_last_used_move[seat] = true;
                     }
                     LastUsedMove::Switch(pi) => {
                         state.evidence[seat].last_public_action = PublicLastAction::Switch(pi);
@@ -287,6 +498,52 @@ fn record_executed_instructions(state: &mut PokeState, instructions: &[Instructi
                 }
             }
             _ => {}
+        }
+    }
+    flags
+}
+
+fn reveal_submitted_moves_post_apply(
+    state: &mut PokeState,
+    snap: &PreStepSnapshot,
+    flags: &WalkFlags,
+) {
+    for seat in 0..2usize {
+        let Some((_mi, ch, cat, is_heal)) = snap.submitted_move[seat] else {
+            continue;
+        };
+        let post_hp = {
+            let side = if seat == 0 {
+                &state.inner.side_one
+            } else {
+                &state.inner.side_two
+            };
+            side.pokemon.pkmn[snap.pre_active[seat]].hp
+        };
+        let ko_unacted = flags.ko_before_act[seat]
+            || (post_hp <= 0 && !flags.saw_last_used_move[seat] && !flags.seat_acted_signal[seat]);
+        let blocked_sleep = snap.pre_status[seat] == PokemonStatus::SLEEP
+            && !flags.woke_up[seat]
+            && ch != Choices::SLEEPTALK;
+        let blocked_freeze = snap.pre_status[seat] == PokemonStatus::FREEZE && !flags.thawed[seat];
+        let blocked_taunt = flags.taunted_before_act[seat] && cat == MoveCategory::Status;
+        let blocked_heal = flags.healblocked_before_act[seat] && is_heal;
+        let blocked_para_or_conf = (snap.pre_status[seat] == PokemonStatus::PARALYZE
+            || snap.pre_confused[seat])
+            && !flags.seat_acted_signal[seat];
+
+        if !flags.paused_by_pivot[seat]
+            && !flags.flinched[seat]
+            && !flags.phased_before_act[seat]
+            && !ko_unacted
+            && !blocked_sleep
+            && !blocked_freeze
+            && !blocked_taunt
+            && !blocked_heal
+            && !blocked_para_or_conf
+        {
+            state.evidence[seat].record_move(snap.pre_active[seat], ch, None);
+            state.evidence[seat].last_public_action = PublicLastAction::Move(ch);
         }
     }
 }
@@ -369,8 +626,10 @@ impl GameKernel for PokeKernel {
                 .or_else(|| branches.last())
         };
         if let Some(chosen) = chosen_opt {
-            record_executed_instructions(state, &chosen.instruction_list);
+            let snap = snapshot_pre_step(state, [mc0, mc1]);
+            let flags = scan_instructions_pre_apply(state, &snap, &chosen.instruction_list);
             state.inner.apply_instructions(&chosen.instruction_list);
+            reveal_submitted_moves_post_apply(state, &snap, &flags);
         }
 
         // Reveal active slots and publicly observable Magnet Pull trapping vs Steel active.

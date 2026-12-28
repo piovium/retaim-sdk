@@ -278,4 +278,95 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn sleep_wakeup_and_repeated_move_reveal_cleanly() {
+        let data = Arc::new(RandbatsData::load_default());
+        let kernel = PokeKernel::new(data.clone(), DEFAULT_MAX_TURNS);
+        let mut r = SplitMix64::new(101);
+        let mut t0 = data.sample_team(&mut r);
+        let mut t1 = data.sample_team(&mut r);
+        // Make t0 tanky using Splash and slower so it cannot KO or flinch t1.
+        t0[0].hp = 999;
+        t0[0].maxhp = 999;
+        t0[0].speed = 10;
+        t0[0].moves.m0 = data.make_move(Choices::SPLASH);
+        t1[0].hp = 999;
+        t1[0].maxhp = 999;
+        t1[0].speed = 200;
+        t1[0].status = PokemonStatus::SLEEP;
+        t1[0].sleep_turns = 4; // Guaranteed wake in Gen 9 (MAX_SLEEP_TURNS = 4).
+        t1[0].rest_turns = 0;
+        t1[0].moves.m0 = data.make_move(Choices::EARTHQUAKE);
+        let mut st = PokeState::from_teams(t0, t1, DEFAULT_MAX_TURNS);
+        kernel.step_joint(&mut st, [0, 0], &mut r.0);
+        assert_eq!(
+            st.inner.side_two.pokemon.pkmn[0].status,
+            PokemonStatus::NONE
+        );
+        assert!(
+            st.evidence[1]
+                .revealed_move_list(0)
+                .contains(&Choices::EARTHQUAKE),
+            "waking up and executing Earthquake must reveal it"
+        );
+        assert_eq!(
+            st.evidence[1].last_public_action,
+            PublicLastAction::Move(Choices::EARTHQUAKE)
+        );
+        // Second consecutive identical move (poke-engine omits SetLastUsedMove).
+        st.evidence[1].last_public_action = PublicLastAction::None;
+        kernel.step_joint(&mut st, [0, 0], &mut r.0);
+        assert_eq!(
+            st.evidence[1].last_public_action,
+            PublicLastAction::Move(Choices::EARTHQUAKE),
+            "repeated Earthquake must continue updating last_public_action"
+        );
+    }
+
+    #[test]
+    fn fast_vs_slow_pivot_revelation() {
+        let data = Arc::new(RandbatsData::load_default());
+        let kernel = PokeKernel::new(data.clone(), DEFAULT_MAX_TURNS);
+        let mut r = SplitMix64::new(202);
+        let mut t0 = data.sample_team(&mut r);
+        let mut t1 = data.sample_team(&mut r);
+        t0[0].hp = 999;
+        t0[0].maxhp = 999;
+        t0[0].moves.m0 = data.make_move(Choices::UTURN);
+        t0[1].hp = 500;
+        t0[1].maxhp = 500;
+        t1[0].hp = 999;
+        t1[0].maxhp = 999;
+        t1[0].status = PokemonStatus::NONE;
+        t1[0].moves.m0 = data.make_move(Choices::EARTHQUAKE);
+        t0[0].ability = poke_engine::engine::abilities::Abilities::NONE;
+        t1[0].ability = poke_engine::engine::abilities::Abilities::NONE;
+
+        // Fast U-turn pauses slower opponent's queued move.
+        t0[0].speed = 400;
+        t1[0].speed = 50;
+        let mut st_fast = PokeState::from_teams(t0.clone(), t1.clone(), DEFAULT_MAX_TURNS);
+        kernel.step_joint(&mut st_fast, [0, 0], &mut r.0);
+        assert!(st_fast.inner.side_one.force_switch);
+        assert!(
+            !st_fast.evidence[1]
+                .revealed_move_list(0)
+                .contains(&Choices::EARTHQUAKE),
+            "fast pivot must suppress slower opponent's paused move"
+        );
+
+        // Slow U-turn must NOT suppress faster opponent's executed move.
+        t0[0].speed = 50;
+        t1[0].speed = 400;
+        let mut st_slow = PokeState::from_teams(t0, t1, DEFAULT_MAX_TURNS);
+        kernel.step_joint(&mut st_slow, [0, 0], &mut r.0);
+        assert!(st_slow.inner.side_one.force_switch);
+        assert!(
+            st_slow.evidence[1]
+                .revealed_move_list(0)
+                .contains(&Choices::EARTHQUAKE),
+            "slow pivot must NOT suppress faster opponent's executed move"
+        );
+    }
 }
