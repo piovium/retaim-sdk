@@ -1,0 +1,13 @@
+[package]
+name = "retaim-sdk-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Zero-game-specific traits, Rayon BatchEnv, RL targets, and blind-invariance tests."
+
+[lints]
+workspace = true
+
+[dependencies]
+rayon.workspace = true

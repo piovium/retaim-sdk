@@ -1,0 +1,13 @@
+/target
+/Cargo.lock
+**/*.rs.bk
+*.safetensors
+*.pt
+*.pth
+*.ckpt
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+runs/
+.DS_Store
