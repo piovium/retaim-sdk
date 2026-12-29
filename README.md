@@ -13,10 +13,33 @@ Clean-room **MIT-licensed** Bitter-Lesson RL, SO-ISMCTS, and cross-game AI SDK b
 ## Workspace Layout
 
 - `crates/retaim-sdk-core`: `GameKernel`, `ObsLayout`, `ObserverEncoder`, `MatchSpawner`, `Determinizer`, `BatchEnv`, `rl_targets`, and `assert_blind_invariance`.
-- `crates/retaim-sdk-search`: Game-agnostic Hybrid Prior-Anchored Exp3-IX / PUCT `SM-SO-ISMCTS` search with stochastic outcome-keyed trees and wave-batchable `begin_sim` / `finish_eval` execution.
-- `crates/retaim-sdk-py`: Clean-room MIT PyO3 (`abi3-py311`) bridge exposing zero-copy pointer-based `PyPokeBatchEnv`, paired-mirror `PyPokeVsBaselineEnv`, wave-batched `PyPokeSmSearchEvalEnv`, simultaneous R-NaD GAE targets, and HL-Gauss bin targets (excluded from pure-Rust workspace).
-- `python/retaim_sdk_train`: Minimal clean-room MIT PyTorch trainer & Slice 3 benchmark harness (`PlainCoreCtxNet`, `SlicedSOAP`, `SlicedMuon`, `DeferredMcBuffer`, `PfspPool`, `HealthGateState`, `SpotPreemptionWatcher`, `RetaimTrainer`, `eval_slice3`).
-- `examples/poke-engine`: Clean-room MIT adapter over `pmariglia/poke-engine` (`gen9randombattle`, simultaneous-move imperfect-info benchmark, kernel/data/encoder/determinizer/baselines + Gate 1–4 harness).
+- `crates/retaim-sdk-search`: Game-agnostic Hybrid Prior-Anchored Exp3-IX / PUCT `SM-SO-ISMCTS` search with stochastic outcome-keyed trees, 1P `gamma`-discounted backup, and wave-batchable `begin_sim` / `finish_eval` execution.
+- `crates/retaim-sdk-infer`: Zero-Python, zero-Burn pure-Rust FP32 `PlainCoreCtxNet` (`safetensors` + `matrixmultiply` + `rayon`) with fail-closed `retaim-sdk-v1` validation and `PlainCoreCtxEvaluator` (`SearchEvaluator<G>`).
+- `crates/retaim-sdk-py`: Clean-room MIT PyO3 (`abi3-py311`) bridge exposing zero-copy pointer-based `PyPokeBatchEnv`, `PyLiarsDiceBatchEnv`, paired-mirror `PyPokeVsBaselineEnv`, wave-batched `PyPokeSmSearchEvalEnv`, `liars_dice_exact_nash_conv`, simultaneous/alternating GAE targets, and HL-Gauss bin targets (excluded from pure-Rust workspace).
+- `python/retaim_sdk_train`: Minimal clean-room MIT PyTorch trainer & Slice 3 benchmark harness (`PlainCoreCtxNet`, `SlicedSOAP`, `SlicedMuon`, `DeferredMcBuffer`, `PfspPool`, `HealthGateState`, `SpotPreemptionWatcher`, `RetaimTrainer`, `eval_slice3` with `--compile` and `--legacy-no-opp-ability`).
+- `examples/poke-engine`: Clean-room MIT adapter over `pmariglia/poke-engine` (`gen9randombattle`, simultaneous-move imperfect-info benchmark, instruction-triggered `SideEvidence` item/ability tracking, joint Bayesian `RoleSpec` determinizer, `PokeEncoder::legacy_no_opp_ability()`, baselines + Gate 1–4 harness).
+- `examples/liars-dice`: Alternating-turn 1-die Liar's Dice adapter with exact sequence-form `exact_nash_conv` verifier and zero-leak `assert_blind_invariance` tests.
+
+See [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) and [CHANGELOG.md](./CHANGELOG.md).
+
+## Supported Turn Modes
+
+| `TurnMode` | Example / Support | Search Selection | RL Targets / Value |
+| --- | --- | --- | --- |
+| `Simultaneous` | `examples/poke-engine` (`gen9randombattle`) | Hybrid Prior-Anchored Exp3-IX | R-NaD KL shaping + semi-MDP `acted_mask` + HL-Gauss |
+| `Alternating` | `examples/liars-dice` (1-die, exact `NashConv`) | PUCT | `compute_alternating_gae_z_targets` + HL-Gauss |
+| `SinglePlayer` | `BatchEnv` + `SmSoIsmcts` (`gamma` backup) | PUCT (`gamma`-discounted) | Dense-reward bypass of `DeferredMcBuffer` + `compute_alternating_gae_z_targets` |
+
+## Pure-Rust Zero-Python Inference (`retaim-sdk-infer`)
+
+`PlainCoreCtxNet::load_safetensors(path, require_critic)` loads `retaim-sdk-v1` FP32 checkpoints directly in Rust with fail-closed metadata, key-set, shape, dtype, and finiteness checks — zero Python or Burn dependencies.
+
+| Checkpoint | Config | `B` | Max `logits` diff | Max `v_pub` diff | Max `v_crit` diff | Argmax |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Synthetic `syn_0` | `peri_ln=True, qk_norm=True, critic=True, ctx=4` | 5 | `3.35e-8` | `4.30e-8` | `3.25e-8` | `100%` |
+| Synthetic `syn_1` | `peri_ln=False, qk_norm=False, critic=True, ctx=4` | 5 | `1.49e-8` | `1.80e-8` | `3.77e-8` | `100%` |
+| Synthetic `syn_2` | `peri_ln=True, qk_norm=False, critic=False, ctx=0` | 5 | `1.49e-8` | `2.42e-8` | `2.42e-8` | `100%` |
+| Real `poke-engine` `u001600` actor | `d=256, h=8, L=6, peri_ln=True, qk_norm=True` | 16 | `1.10e-5` | `1.06e-6` | `1.06e-6` | `100%` |
 
 ## Verified `poke-engine` (`gen9randombattle`) Benchmarks (Slices 1–3)
 

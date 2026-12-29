@@ -14,11 +14,12 @@ use std::sync::Arc;
 use poke_engine::choices::{Choices, MoveCategory};
 use poke_engine::engine::abilities::Abilities;
 use poke_engine::engine::generate_instructions::generate_instructions_from_move_pair;
-use poke_engine::engine::state::{MoveChoice, PokemonVolatileStatus};
+use poke_engine::engine::items::Items;
+use poke_engine::engine::state::{MoveChoice, PokemonVolatileStatus, Terrain, Weather};
 use poke_engine::instruction::Instruction;
 use poke_engine::state::{
-    LastUsedMove, PokemonIndex, PokemonMoveIndex, PokemonStatus, PokemonType, Side, SideReference,
-    State,
+    LastUsedMove, PokemonBoostableStat, PokemonIndex, PokemonMoveIndex, PokemonStatus, PokemonType,
+    Side, SideReference, State,
 };
 use retaim_sdk_core::{GameKernel, MatchSpawner, SplitMix64, StepInfo, TurnMode};
 
@@ -102,6 +103,13 @@ pub struct SideEvidence {
     pub revealed_moves: [[Option<Choices>; 4]; 6],
     pub revealed_tera: [Option<PokemonType>; 6],
     pub revealed_ability: [Option<Abilities>; 6],
+    /// Current publicly known held item (including `Some(Items::NONE)` if consumed/knocked off).
+    pub revealed_item: [Option<Items>; 6],
+    /// First publicly observed original held item (latched for `RoleSpec` Bayesian filtering).
+    pub revealed_original_item: [Option<Items>; 6],
+    /// Whether the slot's starting item has already been observed via `ChangeItem` or entry
+    /// announcement (prevents latching a tricked/stolen item as original on a `NONE`-item mon).
+    pub original_item_seen: [bool; 6],
     pub last_public_action: PublicLastAction,
 }
 
@@ -112,7 +120,39 @@ impl SideEvidence {
             revealed_moves: [[None; 4]; 6],
             revealed_tera: [None; 6],
             revealed_ability: [None; 6],
+            revealed_item: [None; 6],
+            revealed_original_item: [None; 6],
+            original_item_seen: [false; 6],
             last_public_action: PublicLastAction::None,
+        }
+    }
+
+    #[inline]
+    pub fn record_ability(&mut self, slot: usize, ab: Abilities) {
+        if ab != Abilities::NONE {
+            self.revealed_ability[slot] = Some(ab);
+        }
+    }
+
+    #[inline]
+    pub fn record_item_change(&mut self, slot: usize, current: Items, new_item: Items) {
+        if !self.original_item_seen[slot] {
+            self.original_item_seen[slot] = true;
+            if current != Items::NONE {
+                self.revealed_original_item[slot] = Some(current);
+            }
+        }
+        self.revealed_item[slot] = Some(new_item);
+    }
+
+    #[inline]
+    pub fn record_observed_item(&mut self, slot: usize, item: Items) {
+        if item != Items::NONE {
+            if !self.original_item_seen[slot] {
+                self.original_item_seen[slot] = true;
+                self.revealed_original_item[slot] = Some(item);
+            }
+            self.revealed_item[slot] = Some(item);
         }
     }
 
@@ -167,14 +207,20 @@ impl PokeState {
         inner.side_one.pokemon.pkmn = s1_team;
         inner.side_two.pokemon.pkmn = s2_team;
         let mut evidence = [SideEvidence::new_initial(), SideEvidence::new_initial()];
-        // Turn-0 publicly observable Magnet Pull trapping vs Steel lead.
+        // Turn-0 publicly observable Magnet Pull trapping vs Steel lead & Air Balloon entry message.
         let s1_act = inner.side_one.get_active_immutable();
         let s2_act = inner.side_two.get_active_immutable();
         if s1_act.ability == Abilities::MAGNETPULL && s2_act.has_type(&PokemonType::STEEL) {
-            evidence[0].revealed_ability[0] = Some(Abilities::MAGNETPULL);
+            evidence[0].record_ability(0, Abilities::MAGNETPULL);
         }
         if s2_act.ability == Abilities::MAGNETPULL && s1_act.has_type(&PokemonType::STEEL) {
-            evidence[1].revealed_ability[0] = Some(Abilities::MAGNETPULL);
+            evidence[1].record_ability(0, Abilities::MAGNETPULL);
+        }
+        if s1_act.item == Items::AIRBALLOON {
+            evidence[0].record_observed_item(0, Items::AIRBALLOON);
+        }
+        if s2_act.item == Items::AIRBALLOON {
+            evidence[1].record_observed_item(0, Items::AIRBALLOON);
         }
         Self {
             inner,
@@ -204,6 +250,8 @@ fn side_ref_to_seat(sr: SideReference) -> usize {
     }
 }
 
+type SubmittedMove = (PokemonMoveIndex, Choices, MoveCategory, bool, bool);
+
 struct PreStepSnapshot {
     pre_active: [usize; 2],
     pre_status: [PokemonStatus; 2],
@@ -211,7 +259,7 @@ struct PreStepSnapshot {
     pre_taunted: [bool; 2],
     pre_healblocked: [bool; 2],
     submitted_switch: [bool; 2],
-    submitted_move: [Option<(PokemonMoveIndex, Choices, MoveCategory, bool)>; 2],
+    submitted_move: [Option<SubmittedMove>; 2],
 }
 
 fn snapshot_pre_step(state: &PokeState, actions: [MoveChoice; 2]) -> PreStepSnapshot {
@@ -246,7 +294,13 @@ fn snapshot_pre_step(state: &PokeState, actions: [MoveChoice; 2]) -> PreStepSnap
             MoveChoice::Move(mi) | MoveChoice::MoveTera(mi) | MoveChoice::MoveMega(mi) => {
                 let mv = &active.moves[&mi];
                 if mv.id != Choices::NONE {
-                    Some((mi, mv.id, mv.choice.category, mv.choice.flags.heal))
+                    Some((
+                        mi,
+                        mv.id,
+                        mv.choice.category,
+                        mv.choice.flags.heal,
+                        mv.choice.flags.contact,
+                    ))
                 } else {
                     None
                 }
@@ -284,6 +338,10 @@ fn scan_instructions_pre_apply(
     instructions: &[Instruction],
 ) -> WalkFlags {
     let mut cur_active = snap.pre_active;
+    let mut cur_ability = [
+        state.inner.side_one.pokemon.pkmn[cur_active[0]].ability,
+        state.inner.side_two.pokemon.pkmn[cur_active[1]].ability,
+    ];
     let mut cur_hp = [
         state.inner.side_one.pokemon.pkmn[cur_active[0]].hp,
         state.inner.side_two.pokemon.pkmn[cur_active[1]].hp,
@@ -292,6 +350,7 @@ fn scan_instructions_pre_apply(
         state.inner.side_one.damage_dealt.damage,
         state.inner.side_two.damage_dealt.damage,
     ];
+    let mut last_switched_in: Option<usize> = None;
     let mut flags = WalkFlags {
         flinched: [false; 2],
         paused_by_pivot: [false; 2],
@@ -325,22 +384,33 @@ fn scan_instructions_pre_apply(
             }
             Instruction::Switch(s) => {
                 let seat = side_ref_to_seat(s.side_ref);
+                let prev_i = cur_active[seat];
                 let next_i = pkmn_idx_to_usize(s.next_index);
-                let side = if seat == 0 {
-                    &state.inner.side_one
-                } else {
-                    &state.inner.side_two
+                let (next_hp, next_item, next_ab) = {
+                    let side = if seat == 0 {
+                        &state.inner.side_one
+                    } else {
+                        &state.inner.side_two
+                    };
+                    let pk = &side.pokemon.pkmn[next_i];
+                    (pk.hp, pk.item, pk.ability)
                 };
                 state.evidence[seat].revealed_party_mask |= 1 << next_i;
                 state.evidence[seat].last_public_action = PublicLastAction::Switch(s.next_index);
+                if next_item == Items::AIRBALLOON {
+                    state.evidence[seat].record_observed_item(next_i, Items::AIRBALLOON);
+                }
                 if !snap.submitted_switch[seat]
                     && !flags.saw_last_used_move[seat]
                     && !flags.seat_acted_signal[seat]
                 {
                     flags.phased_before_act[seat] = true;
                 }
+                let _ = prev_i;
                 cur_active[seat] = next_i;
-                cur_hp[seat] = side.pokemon.pkmn[next_i].hp;
+                cur_ability[seat] = next_ab;
+                cur_hp[seat] = next_hp;
+                last_switched_in = Some(seat);
                 flags.flinched[seat] = false;
             }
             Instruction::ToggleTerastallized(t) => {
@@ -369,13 +439,31 @@ fn scan_instructions_pre_apply(
                     }
                 }
                 if cs.new_status == PokemonStatus::SLEEP
-                    && matches!(snap.submitted_move[seat], Some((_, Choices::REST, _, _)))
+                    && matches!(snap.submitted_move[seat], Some((_, Choices::REST, _, _, _)))
                 {
                     flags.seat_acted_signal[seat] = true;
                 } else if cs.new_status != PokemonStatus::NONE
                     && snap.submitted_move[1 - seat].is_some()
                 {
                     flags.seat_acted_signal[1 - seat] = true;
+                }
+                // Natural Cure strictly on switch-out (never on Heal Bell / Aromatherapy bench clears).
+                let slot = pkmn_idx_to_usize(cs.pokemon_index);
+                let pk_ab = {
+                    let side = if seat == 0 {
+                        &state.inner.side_one
+                    } else {
+                        &state.inner.side_two
+                    };
+                    side.pokemon.pkmn[slot].base_ability
+                };
+                if cs.old_status != PokemonStatus::NONE
+                    && cs.new_status == PokemonStatus::NONE
+                    && pk_ab == Abilities::NATURALCURE
+                    && snap.submitted_switch[seat]
+                    && slot == snap.pre_active[seat]
+                {
+                    state.evidence[seat].record_ability(slot, Abilities::NATURALCURE);
                 }
             }
             Instruction::ApplyVolatileStatus(a) => {
@@ -406,8 +494,43 @@ fn scan_instructions_pre_apply(
                 {
                     flags.seat_acted_signal[1 - target] = true;
                 }
+                let t_slot = cur_active[target];
+                let t_ab = {
+                    let side = if target == 0 {
+                        &state.inner.side_one
+                    } else {
+                        &state.inner.side_two
+                    };
+                    side.pokemon.pkmn[t_slot].base_ability
+                };
+                if a.volatile_status == PokemonVolatileStatus::SLOWSTART
+                    && t_ab == Abilities::SLOWSTART
+                {
+                    state.evidence[target].record_ability(t_slot, Abilities::SLOWSTART);
+                } else if matches!(
+                    a.volatile_status,
+                    PokemonVolatileStatus::PROTOSYNTHESISATK
+                        | PokemonVolatileStatus::PROTOSYNTHESISDEF
+                        | PokemonVolatileStatus::PROTOSYNTHESISSPA
+                        | PokemonVolatileStatus::PROTOSYNTHESISSPD
+                        | PokemonVolatileStatus::PROTOSYNTHESISSPE
+                ) && t_ab == Abilities::PROTOSYNTHESIS
+                {
+                    state.evidence[target].record_ability(t_slot, Abilities::PROTOSYNTHESIS);
+                } else if matches!(
+                    a.volatile_status,
+                    PokemonVolatileStatus::QUARKDRIVEATK
+                        | PokemonVolatileStatus::QUARKDRIVEDEF
+                        | PokemonVolatileStatus::QUARKDRIVESPA
+                        | PokemonVolatileStatus::QUARKDRIVESPD
+                        | PokemonVolatileStatus::QUARKDRIVESPE
+                ) && t_ab == Abilities::QUARKDRIVE
+                {
+                    state.evidence[target].record_ability(t_slot, Abilities::QUARKDRIVE);
+                }
             }
             Instruction::ChangeDamageDealtDamage(cd) => {
+                last_switched_in = None;
                 let seat = side_ref_to_seat(cd.side_ref);
                 cur_dd[seat] = cur_dd[seat].saturating_add(cd.damage_change);
                 if cur_dd[seat] > 0 && snap.submitted_move[seat].is_some() {
@@ -415,12 +538,14 @@ fn scan_instructions_pre_apply(
                 }
             }
             Instruction::DamageSubstitute(d) => {
+                last_switched_in = None;
                 let target = side_ref_to_seat(d.side_ref);
                 if snap.submitted_move[1 - target].is_some() {
                     flags.seat_acted_signal[1 - target] = true;
                 }
             }
             Instruction::Damage(d) => {
+                last_switched_in = None;
                 let target = side_ref_to_seat(d.side_ref);
                 cur_hp[target] = cur_hp[target].saturating_sub(d.damage_amount);
                 if cur_hp[target] <= 0
@@ -436,13 +561,95 @@ fn scan_instructions_pre_apply(
                 if b.amount > 0 && snap.submitted_move[seat].is_some() {
                     flags.seat_acted_signal[seat] = true;
                 }
+                let s_slot = cur_active[seat];
+                let o_slot = cur_active[1 - seat];
+                let (s_ab, o_ab) = {
+                    let (ss, os) = if seat == 0 {
+                        (&state.inner.side_one, &state.inner.side_two)
+                    } else {
+                        (&state.inner.side_two, &state.inner.side_one)
+                    };
+                    (
+                        ss.pokemon.pkmn[s_slot].base_ability,
+                        os.pokemon.pkmn[o_slot].base_ability,
+                    )
+                };
+                if last_switched_in == Some(1 - seat)
+                    && b.stat == PokemonBoostableStat::Attack
+                    && b.amount == -1
+                    && o_ab == Abilities::INTIMIDATE
+                {
+                    state.evidence[1 - seat].record_ability(o_slot, Abilities::INTIMIDATE);
+                } else if last_switched_in == Some(seat) && b.amount == 1 {
+                    match (b.stat, s_ab) {
+                        (PokemonBoostableStat::Attack, Abilities::INTREPIDSWORD) => {
+                            state.evidence[seat].record_ability(s_slot, Abilities::INTREPIDSWORD);
+                        }
+                        (PokemonBoostableStat::Defense, Abilities::DAUNTLESSSHIELD) => {
+                            state.evidence[seat].record_ability(s_slot, Abilities::DAUNTLESSSHIELD);
+                        }
+                        (
+                            PokemonBoostableStat::Attack | PokemonBoostableStat::SpecialAttack,
+                            Abilities::DOWNLOAD,
+                        ) => {
+                            state.evidence[seat].record_ability(s_slot, Abilities::DOWNLOAD);
+                        }
+                        (PokemonBoostableStat::Speed, Abilities::EMBODYASPECTTEAL) => {
+                            state.evidence[seat]
+                                .record_ability(s_slot, Abilities::EMBODYASPECTTEAL);
+                        }
+                        (
+                            PokemonBoostableStat::SpecialDefense,
+                            Abilities::EMBODYASPECTWELLSPRING,
+                        ) => {
+                            state.evidence[seat]
+                                .record_ability(s_slot, Abilities::EMBODYASPECTWELLSPRING);
+                        }
+                        (PokemonBoostableStat::Defense, Abilities::EMBODYASPECTCORNERSTONE) => {
+                            state.evidence[seat]
+                                .record_ability(s_slot, Abilities::EMBODYASPECTCORNERSTONE);
+                        }
+                        (PokemonBoostableStat::Attack, Abilities::EMBODYASPECTHEARTHFLAME) => {
+                            state.evidence[seat]
+                                .record_ability(s_slot, Abilities::EMBODYASPECTHEARTHFLAME);
+                        }
+                        _ => {}
+                    }
+                }
             }
             Instruction::Heal(h) => {
                 let seat = side_ref_to_seat(h.side_ref);
-                if let Some((_, _, _, is_heal)) = snap.submitted_move[seat]
-                    && is_heal
-                {
+                let is_move_heal = matches!(snap.submitted_move[seat], Some((_, _, _, true, _)));
+                if is_move_heal {
                     flags.seat_acted_signal[seat] = true;
+                }
+                let slot = cur_active[seat];
+                let (pk_ab, pk_maxhp) = {
+                    let side = if seat == 0 {
+                        &state.inner.side_one
+                    } else {
+                        &state.inner.side_two
+                    };
+                    let p = &side.pokemon.pkmn[slot];
+                    (p.base_ability, p.maxhp)
+                };
+                if h.heal_amount > 0 && pk_maxhp > 0 && !is_move_heal {
+                    let pre_missing = pk_maxhp.saturating_sub(cur_hp[seat]).max(0);
+                    if pk_ab == Abilities::REGENERATOR
+                        && snap.submitted_switch[seat]
+                        && slot == snap.pre_active[seat]
+                        && h.heal_amount == (pk_maxhp / 3).min(pre_missing)
+                    {
+                        state.evidence[seat].record_ability(slot, Abilities::REGENERATOR);
+                    }
+                }
+                if pk_maxhp > 0 {
+                    cur_hp[seat] = cur_hp[seat]
+                        .saturating_add(h.heal_amount)
+                        .clamp(0, pk_maxhp);
+                }
+                if is_move_heal {
+                    last_switched_in = None;
                 }
             }
             Instruction::ChangeSideCondition(sc) => {
@@ -455,12 +662,72 @@ fn scan_instructions_pre_apply(
                     flags.seat_acted_signal[target] = true;
                 }
             }
-            Instruction::ChangeWeather(_)
-            | Instruction::ChangeTerrain(_)
-            | Instruction::ToggleTrickRoom(_) => {
+            Instruction::ChangeWeather(cw) => {
                 // Attribute field changes to any acting seat submitting a Status move.
                 for seat in 0..2usize {
-                    if let Some((_, _, MoveCategory::Status, _)) = snap.submitted_move[seat] {
+                    if let Some((_, _, MoveCategory::Status, _, _)) = snap.submitted_move[seat] {
+                        flags.seat_acted_signal[seat] = true;
+                    }
+                }
+                if let Some(sw_seat) = last_switched_in {
+                    let s_slot = cur_active[sw_seat];
+                    let s_ab = {
+                        let side = if sw_seat == 0 {
+                            &state.inner.side_one
+                        } else {
+                            &state.inner.side_two
+                        };
+                        side.pokemon.pkmn[s_slot].base_ability
+                    };
+                    let matches_setter = matches!(
+                        (cw.new_weather, s_ab),
+                        (
+                            Weather::SUN,
+                            Abilities::DROUGHT | Abilities::ORICHALCUMPULSE
+                        ) | (Weather::HARSHSUN, Abilities::DESOLATELAND)
+                            | (Weather::RAIN, Abilities::DRIZZLE)
+                            | (Weather::HEAVYRAIN, Abilities::PRIMORDIALSEA)
+                            | (Weather::SAND, Abilities::SANDSTREAM)
+                            | (Weather::SNOW | Weather::HAIL, Abilities::SNOWWARNING)
+                    );
+                    if matches_setter {
+                        state.evidence[sw_seat].record_ability(s_slot, s_ab);
+                    }
+                }
+            }
+            Instruction::ChangeTerrain(ct) => {
+                for seat in 0..2usize {
+                    if let Some((_, _, MoveCategory::Status, _, _)) = snap.submitted_move[seat] {
+                        flags.seat_acted_signal[seat] = true;
+                    }
+                }
+                if let Some(sw_seat) = last_switched_in {
+                    let s_slot = cur_active[sw_seat];
+                    let s_ab = {
+                        let side = if sw_seat == 0 {
+                            &state.inner.side_one
+                        } else {
+                            &state.inner.side_two
+                        };
+                        side.pokemon.pkmn[s_slot].base_ability
+                    };
+                    let matches_setter = matches!(
+                        (ct.new_terrain, s_ab),
+                        (
+                            Terrain::ELECTRICTERRAIN,
+                            Abilities::ELECTRICSURGE | Abilities::HADRONENGINE
+                        ) | (Terrain::GRASSYTERRAIN, Abilities::GRASSYSURGE)
+                            | (Terrain::MISTYTERRAIN, Abilities::MISTYSURGE)
+                            | (Terrain::PSYCHICTERRAIN, Abilities::PSYCHICSURGE)
+                    );
+                    if matches_setter {
+                        state.evidence[sw_seat].record_ability(s_slot, s_ab);
+                    }
+                }
+            }
+            Instruction::ToggleTrickRoom(_) => {
+                for seat in 0..2usize {
+                    if let Some((_, _, MoveCategory::Status, _, _)) = snap.submitted_move[seat] {
                         flags.seat_acted_signal[seat] = true;
                     }
                 }
@@ -483,13 +750,77 @@ fn scan_instructions_pre_apply(
                     flags.seat_acted_signal[seat] = true;
                 }
             }
+            Instruction::ChangeAbility(ca) => {
+                let seat = side_ref_to_seat(ca.side_ref);
+                let s_slot = cur_active[seat];
+                let o_slot = cur_active[1 - seat];
+                let prev_s_ab = cur_ability[seat];
+                let o_base = {
+                    let os = if seat == 0 {
+                        &state.inner.side_two
+                    } else {
+                        &state.inner.side_one
+                    };
+                    os.pokemon.pkmn[o_slot].base_ability
+                };
+                // Only attribute Trace during its switch-in window when Trace copies the current
+                // opponent ability (never on switch-out ability revert!).
+                if last_switched_in == Some(seat) && prev_s_ab == Abilities::TRACE {
+                    state.evidence[seat].record_ability(s_slot, Abilities::TRACE);
+                    if cur_ability[1 - seat] == o_base {
+                        state.evidence[1 - seat].record_ability(o_slot, o_base);
+                    }
+                }
+                let next_i16 = (prev_s_ab as i16).wrapping_add(ca.ability_change);
+                cur_ability[seat] = if next_i16 == cur_ability[1 - seat] as i16 {
+                    cur_ability[1 - seat]
+                } else {
+                    let ss = if seat == 0 {
+                        &state.inner.side_one
+                    } else {
+                        &state.inner.side_two
+                    };
+                    let base = ss.pokemon.pkmn[s_slot].base_ability;
+                    if next_i16 == base as i16 {
+                        base
+                    } else {
+                        Abilities::NONE
+                    }
+                };
+            }
+            Instruction::FormeChange(fc) => {
+                let seat = side_ref_to_seat(fc.side_ref);
+                let slot = cur_active[seat];
+                let s_ab = {
+                    let side = if seat == 0 {
+                        &state.inner.side_one
+                    } else {
+                        &state.inner.side_two
+                    };
+                    side.pokemon.pkmn[slot].base_ability
+                };
+                if matches!(
+                    s_ab,
+                    Abilities::DISGUISE
+                        | Abilities::ICEFACE
+                        | Abilities::ZEROTOHERO
+                        | Abilities::SCHOOLING
+                        | Abilities::HUNGERSWITCH
+                        | Abilities::GULPMISSILE
+                ) {
+                    state.evidence[seat].record_ability(slot, s_ab);
+                }
+            }
             Instruction::ChangeItem(ci) => {
                 let target = side_ref_to_seat(ci.side_ref);
+                let slot = cur_active[target];
+                state.evidence[target].record_item_change(slot, ci.current_item, ci.new_item);
                 if snap.submitted_move[1 - target].is_some() {
                     flags.seat_acted_signal[1 - target] = true;
                 }
             }
             Instruction::SetLastUsedMove(lm) => {
+                last_switched_in = None;
                 let seat = side_ref_to_seat(lm.side_ref);
                 match lm.last_used_move {
                     LastUsedMove::Move(_) => {
@@ -515,7 +846,7 @@ fn reveal_submitted_moves_post_apply(
     flags: &WalkFlags,
 ) {
     for seat in 0..2usize {
-        let Some((_mi, ch, cat, is_heal)) = snap.submitted_move[seat] else {
+        let Some((_mi, ch, cat, is_heal, _contact)) = snap.submitted_move[seat] else {
             continue;
         };
         let post_hp = {
@@ -736,6 +1067,13 @@ impl GameKernel for PokeKernel {
                 if let Some(ab) = opp_ev.revealed_ability[i] {
                     mix(ab as i32 as u64);
                 }
+                if let Some(it) = opp_ev.revealed_item[i] {
+                    mix(it as i32 as u64 ^ 0x51A7);
+                }
+                if let Some(oit) = opp_ev.revealed_original_item[i] {
+                    mix(oit as i32 as u64 ^ 0x7A15);
+                }
+                mix(u64::from(opp_ev.original_item_seen[i]) ^ 0x091A);
                 for m in opp_ev.revealed_moves[i].iter().flatten() {
                     mix(*m as i32 as u64);
                 }

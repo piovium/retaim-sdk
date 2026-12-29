@@ -447,19 +447,74 @@ impl RandbatsData {
         required_moves: &[Choices],
         rng: &mut SplitMix64,
     ) -> Pokemon {
-        let matching: Vec<&RoleSpec> = spec
-            .roles
-            .iter()
-            .filter(|r| required_moves.iter().all(|m| r.moves.contains(m)))
-            .collect();
+        self.sample_pokemon_with_evidence(spec, required_moves, None, None, None, rng)
+    }
+
+    /// Joint Bayesian `RoleSpec` sampling with graceful priority-ordered relaxation:
+    /// 1. Match all present `(moves, tera, ability, original_item)`.
+    /// 2. Relax `original_item`.
+    /// 3. Relax `ability`.
+    /// 4. Match `required_moves` only.
+    /// 5. Uniform over `spec.roles`.
+    pub fn sample_pokemon_with_evidence(
+        &self,
+        spec: &SpeciesSpec,
+        required_moves: &[Choices],
+        revealed_tera: Option<PokemonType>,
+        revealed_ability: Option<Abilities>,
+        revealed_original_item: Option<Items>,
+        rng: &mut SplitMix64,
+    ) -> Pokemon {
+        let matches_moves = |r: &RoleSpec| required_moves.iter().all(|m| r.moves.contains(m));
+        let matches_tera = |r: &RoleSpec| revealed_tera.is_none_or(|t| r.tera_types.contains(&t));
+        let matches_ab = |r: &RoleSpec| revealed_ability.is_none_or(|a| r.abilities.contains(&a));
+        let matches_item =
+            |r: &RoleSpec| revealed_original_item.is_none_or(|it| r.items.contains(&it));
+
+        let pick_matching = |want_t: bool, want_a: bool, want_i: bool| -> Vec<&RoleSpec> {
+            spec.roles
+                .iter()
+                .filter(|r| {
+                    matches_moves(r)
+                        && (!want_t || matches_tera(r))
+                        && (!want_a || matches_ab(r))
+                        && (!want_i || matches_item(r))
+                })
+                .collect()
+        };
+
+        let matching = {
+            let m1 = pick_matching(true, true, true);
+            if !m1.is_empty() {
+                m1
+            } else {
+                let m2 = pick_matching(true, true, false);
+                if !m2.is_empty() {
+                    m2
+                } else {
+                    let m3 = pick_matching(true, false, false);
+                    if !m3.is_empty() {
+                        m3
+                    } else {
+                        pick_matching(false, false, false)
+                    }
+                }
+            }
+        };
         let role = if !matching.is_empty() {
             matching[rng.gen_range(matching.len())]
         } else {
             &spec.roles[rng.gen_range(spec.roles.len())]
         };
-        let ability = role.abilities[rng.gen_range(role.abilities.len())];
-        let item = role.items[rng.gen_range(role.items.len())];
-        let tera_type = role.tera_types[rng.gen_range(role.tera_types.len())];
+        let ability = revealed_ability
+            .filter(|a| role.abilities.contains(a))
+            .unwrap_or_else(|| role.abilities[rng.gen_range(role.abilities.len())]);
+        let item = revealed_original_item
+            .filter(|it| role.items.contains(it))
+            .unwrap_or_else(|| role.items[rng.gen_range(role.items.len())]);
+        let tera_type = revealed_tera
+            .filter(|t| role.tera_types.contains(t))
+            .unwrap_or_else(|| role.tera_types[rng.gen_range(role.tera_types.len())]);
 
         let mut picked: Vec<Choices> = Vec::with_capacity(4);
         for &m in required_moves {

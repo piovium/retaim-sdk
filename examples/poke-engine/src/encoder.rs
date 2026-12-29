@@ -204,6 +204,7 @@ fn write_pokemon(
     opp_ev: Option<&SideEvidence>,
     other_active: &Pokemon,
     own_used_tera: bool,
+    encode_opp_ability: bool,
     data: &RandbatsData,
 ) -> i32 {
     if !is_revealed {
@@ -286,7 +287,7 @@ fn write_pokemon(
             } else {
                 0.0
             };
-            f[46] = if ev.revealed_ability[slot].is_some() {
+            f[46] = if encode_opp_ability && ev.revealed_ability[slot].is_some() {
                 1.0
             } else {
                 0.0
@@ -499,7 +500,34 @@ fn write_meta_token(
     vocab_id
 }
 
-pub struct PokeEncoder;
+#[derive(Clone, Copy, Debug)]
+pub struct PokeEncoder {
+    /// When `false`, masks opponent revealed abilities in `Core [6..12] f[46]` and `Ctx [32..38]`
+    /// to prevent OOD shift on legacy checkpoints trained without rich ability-trigger tracking.
+    pub encode_opp_ability: bool,
+}
+
+impl Default for PokeEncoder {
+    fn default() -> Self {
+        Self {
+            encode_opp_ability: true,
+        }
+    }
+}
+
+impl PokeEncoder {
+    pub const fn new() -> Self {
+        Self {
+            encode_opp_ability: true,
+        }
+    }
+
+    pub const fn legacy_no_opp_ability() -> Self {
+        Self {
+            encode_opp_ability: false,
+        }
+    }
+}
 
 impl ObserverEncoder<PokeKernel> for PokeEncoder {
     fn layout(&self) -> ObsLayout {
@@ -668,6 +696,7 @@ impl ObserverEncoder<PokeKernel> for PokeEncoder {
                 None,
                 opp_act,
                 own_used_tera,
+                self.encode_opp_ability,
                 &game.data,
             );
         }
@@ -682,6 +711,7 @@ impl ObserverEncoder<PokeKernel> for PokeEncoder {
                 Some(opp_ev),
                 own_act,
                 opp_used_tera,
+                self.encode_opp_ability,
                 &game.data,
             );
         }
@@ -772,30 +802,32 @@ impl ObserverEncoder<PokeKernel> for PokeEncoder {
             );
         }
 
-        // Ctx [32..38]: opp 6 revealed abilities only.
-        for (slot, pkmn) in opp.pokemon.pkmn.iter().enumerate() {
-            if (opp_ev.revealed_party_mask & (1 << slot)) == 0 {
-                continue;
+        // Ctx [32..38]: opp 6 revealed abilities only (gated for legacy checkpoint compatibility).
+        if self.encode_opp_ability {
+            for (slot, pkmn) in opp.pokemon.pkmn.iter().enumerate() {
+                if (opp_ev.revealed_party_mask & (1 << slot)) == 0 {
+                    continue;
+                }
+                let Some(ab) = opp_ev.revealed_ability[slot] else {
+                    continue;
+                };
+                let vid = game
+                    .data
+                    .ability_vocab
+                    .get(&(ab as i16))
+                    .copied()
+                    .unwrap_or(0);
+                token_ids[CORE_TOKENS + 32 + slot] = write_meta_token(
+                    tok_slice(tf, CORE_TOKENS + 32 + slot),
+                    slot == opp_slot,
+                    pkmn.hp > 0,
+                    true,
+                    false,
+                    -1.0,
+                    slot,
+                    vid,
+                );
             }
-            let Some(ab) = opp_ev.revealed_ability[slot] else {
-                continue;
-            };
-            let vid = game
-                .data
-                .ability_vocab
-                .get(&(ab as i16))
-                .copied()
-                .unwrap_or(0);
-            token_ids[CORE_TOKENS + 32 + slot] = write_meta_token(
-                tok_slice(tf, CORE_TOKENS + 32 + slot),
-                slot == opp_slot,
-                pkmn.hp > 0,
-                true,
-                false,
-                -1.0,
-                slot,
-                vid,
-            );
         }
 
         // Ctx [38..48]: up to 10 revealed moves of opponent's revealed bench mons.

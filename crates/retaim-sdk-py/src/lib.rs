@@ -20,8 +20,8 @@ use retaim_poke_adapter::{
 };
 use retaim_sdk_core::{
     BatchEnv, Determinizer, GameKernel, ObserverEncoder, SimTargetInputs, SimTargetOutputs,
-    SplitMix64, StepBuffers, compute_alternating_gae_z_targets,
-    compute_simultaneous_gae_z_targets, hl_gauss_targets_into,
+    SplitMix64, StepBuffers, compute_alternating_gae_z_targets, compute_simultaneous_gae_z_targets,
+    hl_gauss_targets_into,
 };
 use retaim_sdk_search::{SimStep, SmMctsConfig, SmSoIsmcts, SmWorldSearch};
 
@@ -157,13 +157,14 @@ pub struct PyPokeBatchEnv {
 #[pymethods]
 impl PyPokeBatchEnv {
     #[new]
-    #[pyo3(signature = (num_envs, seed=42, max_turns=150, shaping_gamma=1.0, shaping_scale=0.0))]
+    #[pyo3(signature = (num_envs, seed=42, max_turns=150, shaping_gamma=1.0, shaping_scale=0.0, encode_opp_ability=true))]
     pub fn new(
         num_envs: usize,
         seed: u64,
         max_turns: u16,
         shaping_gamma: f32,
         shaping_scale: f32,
+        encode_opp_ability: bool,
     ) -> PyResult<Self> {
         if num_envs == 0 {
             return Err(PyValueError::new_err("num_envs must be >= 1"));
@@ -174,9 +175,15 @@ impl PyPokeBatchEnv {
         let n_act = checked_mul_usize(2, num_envs, "action_scratch")?;
         let data = Arc::new(RandbatsData::load_default());
         let kernel = PokeKernel::new(data, max_turns);
-        let env = BatchEnv::new(kernel, PokeSpawner, PokeEncoder, num_envs, seed)
-            .with_shaping_gamma(shaping_gamma)
-            .with_shaping_scale(shaping_scale);
+        let env = BatchEnv::new(
+            kernel,
+            PokeSpawner,
+            PokeEncoder { encode_opp_ability },
+            num_envs,
+            seed,
+        )
+        .with_shaping_gamma(shaping_gamma)
+        .with_shaping_scale(shaping_scale);
         let buf = StepBuffers::allocate(num_envs, &env.encoder);
         let action_scratch = vec![0usize; n_act];
         Ok(Self {
@@ -452,7 +459,7 @@ pub struct PyPokeVsBaselineEnv {
 #[pymethods]
 impl PyPokeVsBaselineEnv {
     #[new]
-    #[pyo3(signature = (num_games, baseline, worlds=4, iters_per_world=1000, seed=42, max_turns=150))]
+    #[pyo3(signature = (num_games, baseline, worlds=4, iters_per_world=1000, seed=42, max_turns=150, encode_opp_ability=true))]
     pub fn new(
         num_games: usize,
         baseline: &str,
@@ -460,6 +467,7 @@ impl PyPokeVsBaselineEnv {
         iters_per_world: u32,
         seed: u64,
         max_turns: u16,
+        encode_opp_ability: bool,
     ) -> PyResult<Self> {
         if num_games == 0 || !num_games.is_multiple_of(2) {
             return Err(PyValueError::new_err(
@@ -469,7 +477,7 @@ impl PyPokeVsBaselineEnv {
         let baseline_enum = parse_baseline(baseline, worlds, iters_per_world)?;
         let data = Arc::new(RandbatsData::load_default());
         let kernel = PokeKernel::new(data.clone(), max_turns);
-        let encoder = PokeEncoder;
+        let encoder = PokeEncoder { encode_opp_ability };
         let layout = encoder.layout();
         let mut scratch = vec![0.0f32; layout.action_dim];
         let mut slots = Vec::with_capacity(num_games);
@@ -679,7 +687,8 @@ impl PyPokeSmSearchEvalEnv {
         baseline_worlds=4,
         baseline_iters=1000,
         seed=42,
-        max_turns=150
+        max_turns=150,
+        encode_opp_ability=true
     ))]
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -694,6 +703,7 @@ impl PyPokeSmSearchEvalEnv {
         baseline_iters: u32,
         seed: u64,
         max_turns: u16,
+        encode_opp_ability: bool,
     ) -> PyResult<Self> {
         if num_games == 0 || !num_games.is_multiple_of(2) {
             return Err(PyValueError::new_err(
@@ -708,7 +718,7 @@ impl PyPokeSmSearchEvalEnv {
         let sw = search_worlds.max(1);
         let data = Arc::new(RandbatsData::load_default());
         let kernel = PokeKernel::new(data.clone(), max_turns);
-        let encoder = PokeEncoder;
+        let encoder = PokeEncoder { encode_opp_ability };
         let layout = encoder.layout();
         let mut scratch = vec![0.0f32; layout.action_dim];
         let mut slots = Vec::with_capacity(num_games);
@@ -1412,7 +1422,9 @@ pub fn liars_dice_exact_nash_conv(
     p1_probs: Vec<f32>,
 ) -> PyResult<f64> {
     if !(2..=4).contains(&num_faces) {
-        return Err(PyValueError::new_err("num_faces must be in 2..=4 for exact NashConv"));
+        return Err(PyValueError::new_err(
+            "num_faces must be in 2..=4 for exact NashConv",
+        ));
     }
     let game = LiarsDiceKernel::new(num_faces);
     let a_dim = game.action_space_size();
@@ -1495,11 +1507,7 @@ pub fn compute_alternating_gae_z_targets_ptrs(
     let (zt_addr, zt_r) = checked_byte_range::<f32>(out_z_ptr, total, "out_z")?;
 
     check_disjoint_ranges(
-        &[
-            ("out_adv", adv_r),
-            ("out_ret", ret_r),
-            ("out_z", zt_r),
-        ],
+        &[("out_adv", adv_r), ("out_ret", ret_r), ("out_z", zt_r)],
         &[
             ("rewards", rew_r),
             ("values", val_r),
@@ -1692,10 +1700,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyLiarsDiceBatchEnv>()?;
     m.add_class::<PyPokeVsBaselineEnv>()?;
     m.add_class::<PyPokeSmSearchEvalEnv>()?;
-    m.add_function(wrap_pyfunction!(
-        compute_alternating_gae_z_targets_ptrs,
-        m
-    )?)?;
+    m.add_function(wrap_pyfunction!(compute_alternating_gae_z_targets_ptrs, m)?)?;
     m.add_function(wrap_pyfunction!(
         compute_simultaneous_gae_z_targets_ptrs,
         m

@@ -71,9 +71,14 @@ pub fn perturb_hidden_for_test(
                 .get(&(base_id as i16))
                 .copied()
                 .unwrap_or_else(|| r.gen_range(game.data.species.len()));
-            let mut rep = game
-                .data
-                .sample_pokemon(&game.data.species[sp_i], &req, &mut r);
+            let mut rep = game.data.sample_pokemon_with_evidence(
+                &game.data.species[sp_i],
+                &req,
+                ev.revealed_tera[slot],
+                ev.revealed_ability[slot],
+                ev.revealed_original_item[slot],
+                &mut r,
+            );
             rep.id = cur_id;
             if forme_has_distinct_base_stats(cur_id) {
                 let (_, atk, def, spa, spd, spe) = rep.calculate_stats_from_base_stats();
@@ -102,6 +107,9 @@ pub fn perturb_hidden_for_test(
                 rep.ability = ab;
                 rep.base_ability = ab;
             }
+            if let Some(it) = ev.revealed_item[slot] {
+                rep.item = it;
+            }
             *pkmn = rep;
         }
     }
@@ -126,7 +134,8 @@ mod tests {
     use poke_engine::pokemon::PokemonName;
     use poke_engine::state::{LastUsedMove, PokemonStatus};
     use retaim_sdk_core::{
-        Determinizer, GameKernel, MatchSpawner, SplitMix64, assert_blind_invariance,
+        Determinizer, GameKernel, MatchSpawner, ObserverEncoder, SplitMix64,
+        assert_blind_invariance,
     };
 
     use super::*;
@@ -168,7 +177,7 @@ mod tests {
     fn poke_encoder_and_determinizer_serialize_blind_invariant() {
         let data = Arc::new(RandbatsData::load_default());
         let kernel = PokeKernel::new(data.clone(), DEFAULT_MAX_TURNS);
-        let encoder = PokeEncoder;
+        let encoder = PokeEncoder::new();
         let det = PokeDeterminizer;
         let spawner = PokeSpawner;
 
@@ -280,6 +289,126 @@ mod tests {
     }
 
     #[test]
+    fn item_and_ability_triggers_narrow_evidence_and_legacy_encoder_masks_opp_ability() {
+        use poke_engine::engine::abilities::Abilities;
+        use poke_engine::engine::items::Items;
+
+        let data = Arc::new(RandbatsData::load_default());
+        let kernel = PokeKernel::new(data.clone(), DEFAULT_MAX_TURNS);
+        let det = PokeDeterminizer;
+        let mut r = SplitMix64::new(777);
+
+        let mut t0 = data.sample_team(&mut r);
+        let mut t1 = data.sample_team(&mut r);
+        t1[0].item = Items::AIRBALLOON;
+        t0[0].moves.m0 = data.make_move(Choices::KNOCKOFF);
+        let mut st = PokeState::from_teams(t0, t1, DEFAULT_MAX_TURNS);
+        assert_eq!(st.evidence[1].revealed_item[0], Some(Items::AIRBALLOON));
+        assert_eq!(
+            st.evidence[1].revealed_original_item[0],
+            Some(Items::AIRBALLOON)
+        );
+
+        let mut rng = 42u64;
+        kernel.step_joint(&mut st, [0, 14], &mut rng);
+        if st.inner.side_two.pokemon.pkmn[0].hp > 0
+            && st.inner.side_two.pokemon.pkmn[0].item == Items::NONE
+        {
+            assert_eq!(st.evidence[1].revealed_item[0], Some(Items::NONE));
+            assert_eq!(
+                st.evidence[1].revealed_original_item[0],
+                Some(Items::AIRBALLOON)
+            );
+            let mut parts = Vec::new();
+            det.sample_particles(&kernel, &st, 0, None, 4, &mut rng, &mut parts);
+            for w in &parts {
+                assert_eq!(
+                    w.inner.side_two.pokemon.pkmn[0].item,
+                    Items::NONE,
+                    "determinizer must preserve knocked-off Items::NONE"
+                );
+            }
+        }
+
+        let mut t2 = data.sample_team(&mut r);
+        let mut t3 = data.sample_team(&mut r);
+        t2[0].moves.m0 = data.make_move(Choices::PROTECT);
+        t3[0].item = Items::LEFTOVERS;
+        t3[0].hp = (t3[0].maxhp / 2).max(1);
+        t3[0].ability = Abilities::INTIMIDATE;
+        t3[0].base_ability = Abilities::INTIMIDATE;
+        t3[0].moves.m0 = data.make_move(Choices::SPLASH);
+        let mut st_trig = PokeState::from_teams(t2, t3, DEFAULT_MAX_TURNS);
+        st_trig.evidence[1].record_ability(0, Abilities::INTIMIDATE);
+        st_trig.evidence[1].record_observed_item(0, Items::LEFTOVERS);
+
+        // Regression guard (m3): a NONE-item mon tricked an item later must not latch the
+        // tricked item as its original item.
+        let mut ev_none = SideEvidence::new_initial();
+        ev_none.record_item_change(0, Items::NONE, Items::LEFTOVERS);
+        ev_none.record_observed_item(0, Items::LEFTOVERS);
+        assert_eq!(ev_none.revealed_item[0], Some(Items::LEFTOVERS));
+        assert_eq!(ev_none.revealed_original_item[0], None);
+        assert!(ev_none.original_item_seen[0]);
+
+        let enc_new = PokeEncoder::new();
+        let enc_leg = PokeEncoder::legacy_no_opp_ability();
+        let layout = enc_new.layout();
+        let mut obs_n = vec![0.0f32; layout.obs_f32_dim()];
+        let mut tok_n = vec![0i32; layout.num_tokens()];
+        let mut msk_n = vec![0.0f32; layout.action_dim];
+        let mut obs_l = vec![0.0f32; layout.obs_f32_dim()];
+        let mut tok_l = vec![0i32; layout.num_tokens()];
+        let mut msk_l = vec![0.0f32; layout.action_dim];
+        enc_new.encode_public(&kernel, &st_trig, 0, &mut obs_n, &mut tok_n, &mut msk_n);
+        enc_leg.encode_public(&kernel, &st_trig, 0, &mut obs_l, &mut tok_l, &mut msk_l);
+
+        assert_eq!(obs_n[GLOBAL_DIM + 6 * TOKEN_FEAT_DIM + 46], 1.0);
+        assert_eq!(obs_l[GLOBAL_DIM + 6 * TOKEN_FEAT_DIM + 46], 0.0);
+        assert!(tok_n[CORE_TOKENS + 32] > 0);
+        assert_eq!(tok_l[CORE_TOKENS + 32], 0);
+    }
+
+    #[test]
+    fn poke_blind_invariance_stress_200_mid_battle_views() {
+        let data = Arc::new(RandbatsData::load_default());
+        let kernel = PokeKernel::new(data.clone(), DEFAULT_MAX_TURNS);
+        let encoder = PokeEncoder::new();
+        let det = PokeDeterminizer;
+        let spawner = PokeSpawner;
+
+        let mut checks = 0usize;
+        for g in 0..100u64 {
+            let mut st = spawner.spawn(&kernel, 0xBEEF_0000_u64 ^ g, 0, g as usize);
+            let mut r = SplitMix64::new(0xCAFE_0000_u64 ^ g);
+            for _ in 0..(1 + r.gen_range(12)) {
+                if kernel.is_terminal(&st) {
+                    break;
+                }
+                let a0 = pick_action(Baseline::Random, &kernel, &st, 0, &mut r.0);
+                let a1 = pick_action(Baseline::Random, &kernel, &st, 1, &mut r.0);
+                kernel.step_joint(&mut st, [a0, a1], &mut r.0);
+            }
+            for obs in [0u8, 1u8] {
+                let seed = 0xD00D_0000_u64 ^ (g * 2 + obs as u64);
+                assert_blind_invariance(
+                    &kernel,
+                    &encoder,
+                    &det,
+                    &st,
+                    obs,
+                    None,
+                    |k, s, sd| perturb_hidden_for_test(k, s, sd, obs),
+                    seed,
+                );
+                assert_particles_serialize_equal(&kernel, &det, &st, obs, seed);
+                checks += 1;
+            }
+        }
+        assert_eq!(checks, 200);
+    }
+
+    #[test]
     fn sleep_wakeup_and_repeated_move_reveal_cleanly() {
         let data = Arc::new(RandbatsData::load_default());
         let kernel = PokeKernel::new(data.clone(), DEFAULT_MAX_TURNS);
@@ -378,7 +507,7 @@ mod tests {
         struct DummyPublicEval;
         impl SearchEvaluator<PokeKernel> for DummyPublicEval {
             fn evaluate(&self, game: &PokeKernel, state: &PokeState) -> EvalOutput {
-                let enc = PokeEncoder;
+                let enc = PokeEncoder::new();
                 let lay = enc.layout();
                 let mut ob0 = vec![0.0f32; lay.obs_f32_dim()];
                 let mut tk0 = vec![0i32; lay.num_tokens()];

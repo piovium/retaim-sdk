@@ -119,13 +119,22 @@ def evaluate_raw_nn_vs_baseline(
     max_turns: int = 150,
     device: str | torch.device = "cpu",
     amp_bf16: bool = False,
+    compile_model: bool = False,
+    encode_opp_ability: bool = True,
 ) -> dict[str, Any]:
     """Paired-mirror evaluation of Raw Greedy `net` against a compiled Rust `Baseline`."""
     dev = torch.device(device)
     was_train = net.training
     net.eval()
+    eval_net = torch.compile(net) if (compile_model and dev.type == "cuda") else net
     env = _native.PyPokeVsBaselineEnv(
-        int(num_games), baseline, int(baseline_worlds), int(baseline_iters), int(seed), int(max_turns)
+        int(num_games),
+        baseline,
+        int(baseline_worlds),
+        int(baseline_iters),
+        int(seed),
+        int(max_turns),
+        bool(encode_opp_ability),
     )
     cfg = net.cfg
     pin = dev.type == "cuda"
@@ -148,7 +157,7 @@ def evaluate_raw_nn_vs_baseline(
             td = tok_cpu.to(device=dev, non_blocking=pin)
             md = mask_cpu.to(device=dev, non_blocking=pin)
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
-                out = net(od, td, md)
+                out = eval_net(od, td, md)
             act_cpu.copy_(out["logits"].argmax(dim=-1).to(device="cpu", dtype=torch.int64))
             rem = env.step_learner_ptrs(act_cpu.data_ptr())
             if rem == 0:
@@ -178,6 +187,8 @@ def evaluate_search_vs_baseline(
     max_turns: int = 150,
     device: str | torch.device = "cpu",
     amp_bf16: bool = False,
+    compile_model: bool = False,
+    encode_opp_ability: bool = True,
 ) -> dict[str, Any]:
     """Run wave-batched `SM-SO-ISMCTS` paired-mirror evaluation against `baseline`."""
     if use_det_critic and not net.has_priv_critic:
@@ -186,6 +197,7 @@ def evaluate_search_vs_baseline(
     dev = torch.device(device)
     was_train = net.training
     net.eval()
+    eval_net = torch.compile(net) if (compile_model and dev.type == "cuda") else net
     env = _native.PyPokeSmSearchEvalEnv(
         int(num_games),
         baseline,
@@ -198,6 +210,7 @@ def evaluate_search_vs_baseline(
         int(baseline_iters),
         int(seed),
         int(max_turns),
+        bool(encode_opp_ability),
     )
     cfg = net.cfg
     pin = dev.type == "cuda"
@@ -240,7 +253,7 @@ def evaluate_search_vs_baseline(
                     md = mask_w[s:e].to(device=dev, non_blocking=pin)
                     pd = priv_w[s:e, : cfg.priv_dim].to(device=dev, non_blocking=pin) if priv_w is not None else None
                     with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
-                        out = net(od, td, md, pd)
+                        out = eval_net(od, td, md, pd)
                     logits_w[s:e].copy_(out["logits"].to(device="cpu", dtype=torch.float32))
                     val_key = "v_crit" if use_det_critic else "v_pub"
                     val_w[s:e].copy_(out[val_key].to(device="cpu", dtype=torch.float32))
@@ -249,7 +262,7 @@ def evaluate_search_vs_baseline(
             if is_raw_opp:
                 env.observe_raw_opp_ptrs(obs_o.data_ptr(), tok_o.data_ptr(), mask_o.data_ptr(), act_o.data_ptr())
                 with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
-                    out_o = net(
+                    out_o = eval_net(
                         obs_o.to(device=dev, non_blocking=pin),
                         tok_o.to(device=dev, non_blocking=pin),
                         mask_o.to(device=dev, non_blocking=pin),
@@ -287,6 +300,12 @@ def main() -> None:
     ap.add_argument("--baseline-iters", type=int, default=1000)
     ap.add_argument("--device", default="cpu")
     ap.add_argument("--amp-bf16", action="store_true")
+    ap.add_argument("--compile", action="store_true", help="Enable torch.compile on CUDA eval")
+    ap.add_argument(
+        "--legacy-no-opp-ability",
+        action="store_true",
+        help="Mask opponent revealed abilities to avoid OOD shift on legacy u001600 checkpoints",
+    )
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--max-turns", type=int, default=150)
     ap.add_argument("--tiers", default="1,2,3")
@@ -319,6 +338,8 @@ def main() -> None:
                 max_turns=args.max_turns,
                 device=args.device,
                 amp_bf16=args.amp_bf16,
+                compile_model=args.compile,
+                encode_opp_ability=not args.legacy_no_opp_ability,
             )
             results.append(raw_res)
             print(json.dumps(raw_res), flush=True)
@@ -338,6 +359,8 @@ def main() -> None:
             max_turns=args.max_turns,
             device=args.device,
             amp_bf16=args.amp_bf16,
+            compile_model=args.compile,
+            encode_opp_ability=not args.legacy_no_opp_ability,
         )
         results.append(res)
         print(json.dumps(res), flush=True)

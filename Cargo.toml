@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/retaim-sdk-core",
+    "crates/retaim-sdk-infer",
     "crates/retaim-sdk-search",
     "examples/liars-dice",
     "examples/poke-engine",

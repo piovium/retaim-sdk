@@ -4,7 +4,6 @@
 """Clean-room MIT simultaneous-move RL trainer package for Retaim SDK."""
 
 from .deferred_mc import DeferredMcBuffer
-from .eval_slice3 import evaluate_raw_nn_vs_baseline, evaluate_search_vs_baseline
 from .health_gate import HealthGateConfig, HealthGateState, preflight_ratio_probe
 from .net import PlainCoreCtxConfig, PlainCoreCtxNet, export_safetensors, load_safetensors
 from .pfsp import PfspEntry, PfspPool, SimultaneousRolloutSplit
@@ -67,3 +66,11 @@ __all__ = [
     "sliced_muon_coverage",
     "write_json_atomic",
 ]
+
+
+def __getattr__(name: str):
+    if name in ("evaluate_raw_nn_vs_baseline", "evaluate_search_vs_baseline"):
+        from . import eval_slice3
+
+        return getattr(eval_slice3, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

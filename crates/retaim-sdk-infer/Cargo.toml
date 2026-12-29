@@ -1,0 +1,23 @@
+[package]
+name = "retaim-sdk-infer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pure-Rust, zero-Python FP32 inference and SearchEvaluator for Retaim SDK PlainCoreCtxNet checkpoints."
+
+[lints]
+workspace = true
+
+[dependencies]
+matrixmultiply = "0.3"
+rayon.workspace = true
+retaim-sdk-core = { path = "../retaim-sdk-core" }
+retaim-sdk-search = { path = "../retaim-sdk-search" }
+safetensors = "0.8"
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+retaim-liars-dice-adapter = { path = "../../examples/liars-dice" }
+retaim-poke-adapter = { path = "../../examples/poke-engine" }

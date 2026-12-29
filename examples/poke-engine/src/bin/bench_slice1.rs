@@ -78,7 +78,7 @@ fn main() {
         data.remapped_missing_items
     );
     let kernel = PokeKernel::new(data.clone(), DEFAULT_MAX_TURNS);
-    let encoder = PokeEncoder;
+    let encoder = PokeEncoder::new();
     let spawner = PokeSpawner;
     let det = PokeDeterminizer;
 
@@ -174,7 +174,7 @@ fn main() {
         let mut env = BatchEnv::new(
             PokeKernel::new(data.clone(), DEFAULT_MAX_TURNS),
             PokeSpawner,
-            PokeEncoder,
+            PokeEncoder::new(),
             n_envs,
             42,
         );

@@ -84,9 +84,14 @@ impl Determinizer<PokeKernel> for PokeDeterminizer {
                         .get(&(base_id as i16))
                         .copied()
                         .unwrap_or_else(|| r.gen_range(game.data.species.len()));
-                    let mut sampled =
-                        game.data
-                            .sample_pokemon(&game.data.species[sp_i], &req, &mut r);
+                    let mut sampled = game.data.sample_pokemon_with_evidence(
+                        &game.data.species[sp_i],
+                        &req,
+                        opp_ev.revealed_tera[slot],
+                        opp_ev.revealed_ability[slot],
+                        opp_ev.revealed_original_item[slot],
+                        &mut r,
+                    );
                     sampled.id = cur_id;
                     if forme_has_distinct_base_stats(cur_id) {
                         let (_, atk, def, spa, spd, spe) =
@@ -115,6 +120,9 @@ impl Determinizer<PokeKernel> for PokeDeterminizer {
                     if let Some(ab) = opp_ev.revealed_ability[slot] {
                         sampled.ability = ab;
                         sampled.base_ability = ab;
+                    }
+                    if let Some(it) = opp_ev.revealed_item[slot] {
+                        sampled.item = it;
                     }
                     opp_side.pokemon.pkmn[slot] = sampled;
                 } else {
