@@ -6,6 +6,7 @@ members = [
     "crates/retaim-sdk-search",
     "examples/liars-dice",
     "examples/poke-engine",
+    "examples/sts-lightspeed",
 ]
 exclude = [
     "crates/retaim-sdk-py",

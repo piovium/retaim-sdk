@@ -2,6 +2,11 @@
 
 All notable changes to `retaim-sdk` are documented in this file.
 
+## Unreleased
+
+### Added
+- **Example `examples/sts-lightspeed` (`TurnMode::SinglePlayer`)**: Minimal vendored MIT C++17 FFI adapter over `gamerpuppy/sts_lightspeed` (*Slay the Spire*, pinned commit `7476a81954020087da31d41d16fddf475746ec2d`, race-free `BattleContext::sum` patch, no `nlohmann/json`). Implements strictly order-invariant public pile multiset encoding, top-8 privileged draw-pile critic features, canonicalized Fisher-Yates determinization preserving exact multisets and current-turn intents, 100-state zero-leak `assert_blind_invariance`, 8-env dense-reward `BatchEnv` rollout, zero-Python `PlainCoreCtxEvaluator` smoke, and `SmSoIsmcts(4w×16s)` (`+0.886` vs random `+0.479`, `Δ=+0.407` across 24 Act-1 combats).
+
 ## v0.1.0 — 2026-12-29
 
 Initial MIT open-source release of Retaim SDK.

@@ -19,6 +19,7 @@ Clean-room **MIT-licensed** Bitter-Lesson RL, SO-ISMCTS, and cross-game AI SDK b
 - `python/retaim_sdk_train`: Minimal clean-room MIT PyTorch trainer & Slice 3 benchmark harness (`PlainCoreCtxNet`, `SlicedSOAP`, `SlicedMuon`, `DeferredMcBuffer`, `PfspPool`, `HealthGateState`, `SpotPreemptionWatcher`, `RetaimTrainer`, `eval_slice3` with `--compile` and `--legacy-no-opp-ability`).
 - `examples/poke-engine`: Clean-room MIT adapter over `pmariglia/poke-engine` (`gen9randombattle`, simultaneous-move imperfect-info benchmark, instruction-triggered `SideEvidence` item/ability tracking, joint Bayesian `RoleSpec` determinizer, `PokeEncoder::legacy_no_opp_ability()`, baselines + Gate 1–4 harness).
 - `examples/liars-dice`: Alternating-turn 1-die Liar's Dice adapter with exact sequence-form `exact_nash_conv` verifier and zero-leak `assert_blind_invariance` tests.
+- `examples/sts-lightspeed`: Single-player stochastic POMDP adapter over vendored MIT `gamerpuppy/sts_lightspeed` (*Slay the Spire*, C++17 FFI, `cc` build), with canonical order-invariant draw-pile multiset encoding, top-8 privileged critic features, draw-pile-order/RNG determinization, 100-state zero-leak `assert_blind_invariance`, `BatchEnv` dense-reward rollout, `PlainCoreCtxEvaluator` smoke, and `SmSoIsmcts(4w×16s)` (`+0.886` vs random `+0.479`, `Δ=+0.407` across 24 Act-1 combats).
 
 See [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) and [CHANGELOG.md](./CHANGELOG.md).
 
@@ -28,7 +29,7 @@ See [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) and [CHANGELOG.md](./CHANGELO
 | --- | --- | --- | --- |
 | `Simultaneous` | `examples/poke-engine` (`gen9randombattle`) | Hybrid Prior-Anchored Exp3-IX | R-NaD KL shaping + semi-MDP `acted_mask` + HL-Gauss |
 | `Alternating` | `examples/liars-dice` (1-die, exact `NashConv`) | PUCT | `compute_alternating_gae_z_targets` + HL-Gauss |
-| `SinglePlayer` | `BatchEnv` + `SmSoIsmcts` (`gamma` backup) | PUCT (`gamma`-discounted) | Dense-reward bypass of `DeferredMcBuffer` + `compute_alternating_gae_z_targets` |
+| `SinglePlayer` | `examples/sts-lightspeed` (`sts_lightspeed` C++17 FFI) | PUCT (`gamma`-discounted) | Dense-reward bypass of `DeferredMcBuffer` + `compute_alternating_gae_z_targets` |
 
 ## Pure-Rust Zero-Python Inference (`retaim-sdk-infer`)
 

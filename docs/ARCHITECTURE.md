@@ -12,6 +12,7 @@ Retaim SDK is a clean-room, MIT-licensed Rust + Python framework for imperfect-i
 | `crates/retaim-sdk-py` | Excluded PyO3 (`abi3-py311`) bridge exposing GIL-free pointer-based vectorized envs and target kernels | `PyPokeBatchEnv`, `PyLiarsDiceBatchEnv`, `PyPokeVsBaselineEnv`, `PyPokeSmSearchEvalEnv`, `liars_dice_exact_nash_conv` |
 | `examples/poke-engine` | Simultaneous-move `gen9randombattle` adapter (`poke-engine` 0.0.48 + MIT `pkmn/randbats` data) | `PokeKernel`, `PokeEncoder` (with `legacy_no_opp_ability()` compatibility), `PokeDeterminizer` (joint `RoleSpec` Bayesian filtering on moves, tera, ability, original item), `SideEvidence` |
 | `examples/liars-dice` | Alternating-turn 1-die Liar's Dice adapter with exact sequence-form NashConv | `LiarsDiceKernel`, `LiarsDiceEncoder`, `LiarsDiceDeterminizer`, `exact_nash_conv` |
+| `examples/sts-lightspeed` | Single-player stochastic POMDP adapter over vendored MIT `gamerpuppy/sts_lightspeed` (*Slay the Spire* C++17 FFI, race-patched) | `StsKernel`, `StsEncoder` (order-invariant pile multisets + top-8 privileged draw pile), `StsDeterminizer`, `StsHeuristicEvaluator` |
 
 ## Information-Set Soundness & Zero-Leak Contract
 
