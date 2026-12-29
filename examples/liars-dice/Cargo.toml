@@ -1,0 +1,14 @@
+[package]
+name = "retaim-liars-dice-adapter"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[lints]
+workspace = true
+
+[dependencies]
+retaim-sdk-core = { path = "../../crates/retaim-sdk-core" }
+
+[dev-dependencies]
+retaim-sdk-search = { path = "../../crates/retaim-sdk-search" }

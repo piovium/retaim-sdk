@@ -9,10 +9,12 @@ from pathlib import Path
 
 import pytest
 import torch
-from retaim_sdk_train.net import load_safetensors
+from retaim_sdk_train import _native
+from retaim_sdk_train.net import PlainCoreCtxConfig, PlainCoreCtxNet, load_safetensors
 from retaim_sdk_train.targets import compute_simultaneous_gae_z_targets
 from retaim_sdk_train.trainer import (
     RetaimTrainer,
+    _bucket_pad_forward,
     _compute_pure_mc_targets,
     _ema_decay_at,
     _shaping_scale_at,
@@ -226,3 +228,208 @@ def test_ema_warmup_and_reset_ema_on_resume(tmp_path: Path) -> None:
     t2.load_checkpoint(cfg2.resume_from or "")
     for p_ema, p_raw in zip(t2.ema_net.parameters(), t2.net.parameters(), strict=True):
         assert torch.equal(p_ema, p_raw)
+
+
+def test_bucket_pad_forward_matches_unpadded_grads() -> None:
+    for priv_dim in (8, 0):
+        torch.manual_seed(7)
+        cfg = PlainCoreCtxConfig(
+            global_dim=4,
+            core_tokens=2,
+            ctx_tokens=1,
+            token_feat_dim=2,
+            vocab_size=16,
+            priv_dim=priv_dim,
+            action_dim=4,
+            d_model=16,
+            n_heads=2,
+            n_layers=1,
+            peri_ln=True,
+        )
+        net1 = PlainCoreCtxNet(cfg)
+        net2 = PlainCoreCtxNet(cfg)
+        net2.load_state_dict(net1.state_dict(), strict=True)
+        obs = torch.randn((5, cfg.obs_f32_dim))
+        tok = torch.randint(0, 16, (5, cfg.num_tokens), dtype=torch.int32)
+        mask = torch.ones((5, cfg.action_dim))
+        priv = torch.randn((5, priv_dim)) if priv_dim > 0 else None
+
+        o1 = _bucket_pad_forward(net1, obs, tok, mask, priv, bucket=256, enable=False)
+        o2 = _bucket_pad_forward(net2, obs, tok, mask, priv, bucket=256, enable=True)
+        assert o2["logits"].shape[0] == 5
+        assert torch.allclose(o1["logits"], o2["logits"], atol=1e-5)
+        l1 = o1["logits"].sum() + o1["pub_hl_logits"].sum() + o1["crit_hl_logits"].sum()
+        l2 = o2["logits"].sum() + o2["pub_hl_logits"].sum() + o2["crit_hl_logits"].sum()
+        l1.backward()
+        l2.backward()
+        for (n1, p1), (_, p2) in zip(net1.named_parameters(), net2.named_parameters(), strict=True):
+            assert (p1.grad is None) == (p2.grad is None), n1
+            if p1.grad is not None and p2.grad is not None:
+                assert torch.allclose(p1.grad, p2.grad, atol=1e-5), n1
+
+
+def test_ppg_updates_critic_hl_and_multi_mode_trainer_smoke(tmp_path: Path) -> None:
+    # 1. Alternating Liar's Dice with priv_dim > 0 verifies PPG updates `critic_hl`.
+    def _ld_factory_priv(seed: int, _sh: float):
+        return _native.PyLiarsDiceBatchEnv(8, seed, 4, True)
+
+    cfg_ld = preset_config(
+        "cpu-smoke",
+        num_envs=8,
+        rollout_len=12,
+        total_updates=3,
+        pfsp_frac=0.25,
+        ppg_every=2,
+        d_model=32,
+        n_heads=4,
+        n_layers=1,
+        save_dir=str(tmp_path / "ld_priv"),
+        save_every=0,
+        eval_every=0,
+    )
+    t_ld = RetaimTrainer(cfg_ld, env_factory=_ld_factory_priv)
+    assert t_ld.turn_mode == "alternating"
+    assert t_ld.net.critic_hl is not None
+    # Directly verify `_run_ppg_phase` updates `critic_hl` weights when priv is passed.
+    t_ld.run_update(1)
+    critic_before = t_ld.net.critic_hl.weight.detach().clone()
+    n_g = 6
+    obs_g = torch.randn((n_g, t_ld.net_cfg.obs_f32_dim))
+    tok_g = torch.randint(0, 16, (n_g, t_ld.net_cfg.num_tokens), dtype=torch.int32)
+    mask_g = torch.ones((n_g, t_ld.net_cfg.action_dim))
+    priv_g = torch.randn((n_g, t_ld.net_cfg.priv_dim))
+    z_g = torch.ones((n_g,))
+    t_ld._run_ppg_phase(obs_g, tok_g, mask_g, priv_g, z_g, torch.ones((n_g,)), None, epochs=1)
+    assert not torch.equal(t_ld.net.critic_hl.weight.detach(), critic_before)
+    h_ld = [t_ld.run_update(2), t_ld.run_update(3)]
+    assert len(h_ld) == 2
+
+    # 2. Alternating Liar's Dice with priv_dim == 0.
+    cfg_ld0 = preset_config(
+        "cpu-smoke",
+        num_envs=8,
+        rollout_len=12,
+        total_updates=3,
+        pfsp_frac=0.0,
+        ppg_every=2,
+        d_model=32,
+        n_heads=4,
+        n_layers=1,
+        save_dir=str(tmp_path / "ld_nopriv"),
+        save_every=0,
+        eval_every=0,
+    )
+    t_ld0 = RetaimTrainer(cfg_ld0, env=_native.PyLiarsDiceBatchEnv(8, 99, 4, False))
+    assert t_ld0.net_cfg.priv_dim == 0
+    assert len(t_ld0.train()) == 3
+
+    # Verify exact NashConv binding is callable and positive on uniform policy.
+    n_info = 4 * 9
+    n_act = 9
+    uni = [0.0] * (n_info * n_act)
+    for d in range(4):
+        for lb in range(9):
+            legal = list(range(lb, 8)) + ([8] if lb > 0 else [])
+            for a in legal:
+                uni[(d * 9 + lb) * n_act + a] = 1.0 / len(legal)
+    assert _native.liars_dice_exact_nash_conv(4, uni, uni) > 0.5
+
+    # 3. Single-player stochastic POMDP Python VectorEnv (priv_dim=0, dense step rewards).
+    class _DummySpEnv:
+        def __init__(self, n: int = 8) -> None:
+            self.n = n
+            self.step_cnt = [0] * n
+
+        def layout(self) -> dict[str, int]:
+            return {
+                "global_dim": 4,
+                "core_tokens": 2,
+                "ctx_tokens": 2,
+                "token_feat_dim": 2,
+                "vocab_size": 16,
+                "priv_dim": 0,
+                "action_dim": 3,
+                "belief_dim": 0,
+                "obs_f32_dim": 12,
+                "num_tokens": 4,
+            }
+
+        def turn_mode(self) -> str:
+            return "single_player"
+
+        def num_players(self) -> int:
+            return 1
+
+        def set_shaping_scale(self, _scale: float) -> None:
+            pass
+
+        def _write_obs(self, obs_ptr, tok_ptr, mask_ptr, acted_ptr, active_ptr) -> None:
+            import ctypes
+
+            obs = (ctypes.c_float * (self.n * 2 * 12)).from_address(obs_ptr)
+            tok = (ctypes.c_int32 * (self.n * 2 * 4)).from_address(tok_ptr)
+            mask = (ctypes.c_float * (self.n * 2 * 3)).from_address(mask_ptr)
+            acted = (ctypes.c_float * (self.n * 2)).from_address(acted_ptr)
+            active = (ctypes.c_float * (self.n * 2)).from_address(active_ptr)
+            for i in range(self.n):
+                for s in (0, 1):
+                    acted[i * 2 + s] = 1.0 if s == 0 else 0.0
+                    active[i * 2 + s] = 1.0 if s == 0 else 0.0
+                    for j in range(12):
+                        obs[(i * 2 + s) * 12 + j] = float(self.step_cnt[i]) * 0.25 if j == 0 else (0.5 if j == 10 else 0.0)
+                    for j in range(4):
+                        tok[(i * 2 + s) * 4 + j] = j + 1
+                        if j < 3:
+                            mask[(i * 2 + s) * 3 + j] = 1.0 if s == 0 else 0.0
+
+        def observe_into_ptrs(self, obs_ptr, tok_ptr, mask_ptr, _priv_ptr, acted_ptr, active_ptr) -> None:
+            self._write_obs(obs_ptr, tok_ptr, mask_ptr, acted_ptr, active_ptr)
+
+        def step_into_ptrs(
+            self, actions_ptr, obs_ptr, tok_ptr, mask_ptr, _priv_ptr, acted_ptr, active_ptr, rew_ptr, done_ptr, trunc_ptr, term_ptr
+        ) -> None:
+            import ctypes
+
+            acts = (ctypes.c_int64 * (self.n * 2)).from_address(actions_ptr)
+            rew = (ctypes.c_float * (self.n * 2)).from_address(rew_ptr)
+            done = (ctypes.c_float * self.n).from_address(done_ptr)
+            trunc = (ctypes.c_float * self.n).from_address(trunc_ptr)
+            term = (ctypes.c_float * (self.n * 2)).from_address(term_ptr)
+            for i in range(self.n):
+                self.step_cnt[i] += 1
+                a0 = int(acts[i * 2])
+                rew[i * 2] = 0.25 if a0 == 1 else -0.05
+                rew[i * 2 + 1] = 0.0
+                if self.step_cnt[i] >= 4:
+                    done[i] = 1.0
+                    term[i * 2] = 0.5 if a0 == 1 else -0.5
+                    self.step_cnt[i] = 0
+                else:
+                    done[i] = 0.0
+                    term[i * 2] = 0.0
+                term[i * 2 + 1] = 0.0
+                trunc[i] = 0.0
+            self._write_obs(obs_ptr, tok_ptr, mask_ptr, acted_ptr, active_ptr)
+
+    cfg_sp = preset_config(
+        "cpu-smoke",
+        num_envs=8,
+        rollout_len=8,
+        total_updates=3,
+        ppg_every=2,
+        d_model=32,
+        n_heads=4,
+        n_layers=1,
+        save_dir=str(tmp_path / "sp_run"),
+        save_every=0,
+        eval_every=0,
+    )
+    t_sp = RetaimTrainer(cfg_sp, env=_DummySpEnv(8))
+    assert t_sp.turn_mode == "single_player"
+    assert len(t_sp.train()) == 3
+
+    # 4. Backward compatibility: existing Slice 3B checkpoint (if present locally) loads cleanly.
+    ckpt_3b = Path("runs/slice3b/u001600/model.ema.safetensors")
+    if ckpt_3b.exists():
+        loaded = load_safetensors(ckpt_3b, require_critic=True)
+        assert loaded.cfg.d_model == 256

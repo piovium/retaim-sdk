@@ -11,13 +11,17 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use rayon::prelude::*;
+use retaim_liars_dice_adapter::{
+    LiarsDiceEncoder, LiarsDiceKernel, LiarsDiceSpawner, TabularPolicy, exact_nash_conv,
+};
 use retaim_poke_adapter::PokeDeterminizer;
 use retaim_poke_adapter::{
     Baseline, PokeEncoder, PokeKernel, PokeSpawner, PokeState, RandbatsData, pick_action,
 };
 use retaim_sdk_core::{
     BatchEnv, Determinizer, GameKernel, ObserverEncoder, SimTargetInputs, SimTargetOutputs,
-    SplitMix64, StepBuffers, compute_simultaneous_gae_z_targets, hl_gauss_targets_into,
+    SplitMix64, StepBuffers, compute_alternating_gae_z_targets,
+    compute_simultaneous_gae_z_targets, hl_gauss_targets_into,
 };
 use retaim_sdk_search::{SimStep, SmMctsConfig, SmSoIsmcts, SmWorldSearch};
 
@@ -194,6 +198,14 @@ impl PyPokeBatchEnv {
         self.env.num_envs()
     }
 
+    pub fn turn_mode(&self) -> &'static str {
+        "simultaneous"
+    }
+
+    pub fn num_players(&self) -> u8 {
+        2
+    }
+
     pub fn layout(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
         let l = self.env.encoder.layout();
         let d = PyDict::new(py);
@@ -323,7 +335,7 @@ impl PyPokeBatchEnv {
                 *dst = if src < 0 {
                     0
                 } else {
-                    (src as usize).min(max_slot)
+                    usize::try_from(src).unwrap_or(usize::MAX).min(max_slot)
                 };
             }
             self.env.step_into(&self.action_scratch, &mut self.buf);
@@ -1171,6 +1183,377 @@ impl PyPokeSmSearchEvalEnv {
     }
 }
 
+/// Vectorized alternating-turn Liar's Dice environment (with optional `priv_dim == 0`).
+#[pyclass]
+pub struct PyLiarsDiceBatchEnv {
+    env: BatchEnv<LiarsDiceKernel, LiarsDiceSpawner, LiarsDiceEncoder>,
+    buf: StepBuffers,
+    action_scratch: Vec<usize>,
+}
+
+#[pymethods]
+impl PyLiarsDiceBatchEnv {
+    #[new]
+    #[pyo3(signature = (num_envs, seed=42, num_faces=4, with_priv=true))]
+    pub fn new(num_envs: usize, seed: u64, num_faces: u8, with_priv: bool) -> PyResult<Self> {
+        if num_envs == 0 {
+            return Err(PyValueError::new_err("num_envs must be >= 1"));
+        }
+        if !(2..=6).contains(&num_faces) {
+            return Err(PyValueError::new_err("num_faces must be in 2..=6"));
+        }
+        let n_act = checked_mul_usize(2, num_envs, "action_scratch")?;
+        let kernel = LiarsDiceKernel::new(num_faces);
+        let encoder = LiarsDiceEncoder::new(&kernel, with_priv);
+        let env = BatchEnv::new(kernel, LiarsDiceSpawner, encoder, num_envs, seed);
+        let buf = StepBuffers::allocate(num_envs, &env.encoder);
+        Ok(Self {
+            env,
+            buf,
+            action_scratch: vec![0usize; n_act],
+        })
+    }
+
+    pub fn set_shaping_scale(&mut self, scale: f32) -> PyResult<()> {
+        if !scale.is_finite() {
+            return Err(PyValueError::new_err("shaping_scale must be finite"));
+        }
+        self.env.set_shaping_scale(scale);
+        Ok(())
+    }
+
+    pub fn num_envs(&self) -> usize {
+        self.env.num_envs()
+    }
+
+    pub fn turn_mode(&self) -> &'static str {
+        "alternating"
+    }
+
+    pub fn num_players(&self) -> u8 {
+        2
+    }
+
+    pub fn layout(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
+        let l = self.env.encoder.layout();
+        let d = PyDict::new(py);
+        d.set_item("global_dim", l.global_dim)?;
+        d.set_item("core_tokens", l.core_tokens)?;
+        d.set_item("ctx_tokens", l.ctx_tokens)?;
+        d.set_item("token_feat_dim", l.token_feat_dim)?;
+        d.set_item("vocab_size", l.vocab_size)?;
+        d.set_item("priv_dim", l.priv_dim)?;
+        d.set_item("action_dim", l.action_dim)?;
+        d.set_item("belief_dim", l.belief_dim)?;
+        d.set_item("obs_f32_dim", l.obs_f32_dim())?;
+        d.set_item("num_tokens", l.num_tokens())?;
+        Ok(d.unbind())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn observe_into_ptrs(
+        &mut self,
+        py: Python<'_>,
+        obs_ptr: usize,
+        tok_ptr: usize,
+        mask_ptr: usize,
+        priv_ptr: usize,
+        acted_ptr: usize,
+        active_ptr: usize,
+    ) -> PyResult<()> {
+        let (obs_addr, obs_r) = checked_byte_range::<f32>(obs_ptr, self.buf.obs_f32.len(), "obs")?;
+        let (tok_addr, tok_r) =
+            checked_byte_range::<i32>(tok_ptr, self.buf.token_ids.len(), "tok")?;
+        let (mask_addr, mask_r) =
+            checked_byte_range::<f32>(mask_ptr, self.buf.action_mask.len(), "mask")?;
+        let (priv_addr, priv_r) =
+            checked_byte_range::<f32>(priv_ptr, self.buf.priv_f32.len(), "priv")?;
+        let (acted_addr, acted_r) =
+            checked_byte_range::<f32>(acted_ptr, self.buf.acted_mask.len(), "acted")?;
+        let (active_addr, active_r) =
+            checked_byte_range::<f32>(active_ptr, self.buf.active_mask.len(), "active")?;
+
+        check_disjoint_ranges(
+            &[
+                ("obs", obs_r),
+                ("tok", tok_r),
+                ("mask", mask_r),
+                ("priv", priv_r),
+                ("acted", acted_r),
+                ("active", active_r),
+            ],
+            &[],
+        )?;
+
+        py.detach(|| {
+            self.env.observe_into(&mut self.buf);
+            copy_obs_buffers(
+                &self.buf,
+                obs_addr,
+                tok_addr,
+                mask_addr,
+                priv_addr,
+                acted_addr,
+                active_addr,
+            );
+        });
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_into_ptrs(
+        &mut self,
+        py: Python<'_>,
+        actions_ptr: usize,
+        obs_ptr: usize,
+        tok_ptr: usize,
+        mask_ptr: usize,
+        priv_ptr: usize,
+        acted_ptr: usize,
+        active_ptr: usize,
+        rewards_ptr: usize,
+        dones_ptr: usize,
+        truncated_ptr: usize,
+        term_vals_ptr: usize,
+    ) -> PyResult<()> {
+        let n_act = self.action_scratch.len();
+        let (a_addr, a_r) = checked_byte_range::<i64>(actions_ptr, n_act, "actions")?;
+        let (obs_addr, obs_r) = checked_byte_range::<f32>(obs_ptr, self.buf.obs_f32.len(), "obs")?;
+        let (tok_addr, tok_r) =
+            checked_byte_range::<i32>(tok_ptr, self.buf.token_ids.len(), "tok")?;
+        let (mask_addr, mask_r) =
+            checked_byte_range::<f32>(mask_ptr, self.buf.action_mask.len(), "mask")?;
+        let (priv_addr, priv_r) =
+            checked_byte_range::<f32>(priv_ptr, self.buf.priv_f32.len(), "priv")?;
+        let (acted_addr, acted_r) =
+            checked_byte_range::<f32>(acted_ptr, self.buf.acted_mask.len(), "acted")?;
+        let (active_addr, active_r) =
+            checked_byte_range::<f32>(active_ptr, self.buf.active_mask.len(), "active")?;
+        let (rew_addr, rew_r) =
+            checked_byte_range::<f32>(rewards_ptr, self.buf.rewards.len(), "rewards")?;
+        let (done_addr, done_r) =
+            checked_byte_range::<f32>(dones_ptr, self.buf.dones.len(), "dones")?;
+        let (trunc_addr, trunc_r) =
+            checked_byte_range::<f32>(truncated_ptr, self.buf.truncated.len(), "truncated")?;
+        let (term_addr, term_r) =
+            checked_byte_range::<f32>(term_vals_ptr, self.buf.terminal_values.len(), "term_vals")?;
+
+        check_disjoint_ranges(
+            &[
+                ("obs", obs_r),
+                ("tok", tok_r),
+                ("mask", mask_r),
+                ("priv", priv_r),
+                ("acted", acted_r),
+                ("active", active_r),
+                ("rewards", rew_r),
+                ("dones", done_r),
+                ("truncated", trunc_r),
+                ("term_vals", term_r),
+            ],
+            &[("actions", a_r)],
+        )?;
+
+        let max_slot = self.buf.action_dim.saturating_sub(1);
+        py.detach(|| {
+            // SAFETY: Caller guarantees contiguous `n_act` int64 values remain alive and disjoint.
+            let act_in = unsafe { std::slice::from_raw_parts(a_addr as *const i64, n_act) };
+            for (dst, &src) in self.action_scratch.iter_mut().zip(act_in.iter()) {
+                *dst = if src < 0 {
+                    0
+                } else {
+                    usize::try_from(src).unwrap_or(usize::MAX).min(max_slot)
+                };
+            }
+            self.env.step_into(&self.action_scratch, &mut self.buf);
+            copy_obs_buffers(
+                &self.buf,
+                obs_addr,
+                tok_addr,
+                mask_addr,
+                priv_addr,
+                acted_addr,
+                active_addr,
+            );
+            // SAFETY: Verified non-null, aligned, disjoint output buffers of matching length.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    self.buf.rewards.as_ptr(),
+                    rew_addr as *mut f32,
+                    self.buf.rewards.len(),
+                );
+                std::ptr::copy_nonoverlapping(
+                    self.buf.dones.as_ptr(),
+                    done_addr as *mut f32,
+                    self.buf.dones.len(),
+                );
+                std::ptr::copy_nonoverlapping(
+                    self.buf.truncated.as_ptr(),
+                    trunc_addr as *mut f32,
+                    self.buf.truncated.len(),
+                );
+                std::ptr::copy_nonoverlapping(
+                    self.buf.terminal_values.as_ptr(),
+                    term_addr as *mut f32,
+                    self.buf.terminal_values.len(),
+                );
+            }
+        });
+        Ok(())
+    }
+}
+
+/// Exact tabular NashConv exploitability for 1-die Liar's Dice policies over `(die, last_bid)`.
+#[pyfunction]
+#[pyo3(signature = (num_faces, p0_probs, p1_probs))]
+pub fn liars_dice_exact_nash_conv(
+    num_faces: u8,
+    p0_probs: Vec<f32>,
+    p1_probs: Vec<f32>,
+) -> PyResult<f64> {
+    if !(2..=4).contains(&num_faces) {
+        return Err(PyValueError::new_err("num_faces must be in 2..=4 for exact NashConv"));
+    }
+    let game = LiarsDiceKernel::new(num_faces);
+    let a_dim = game.action_space_size();
+    let n_info = game.num_infosets_per_player();
+    let expected = n_info * a_dim;
+    if p0_probs.len() != expected || p1_probs.len() != expected {
+        return Err(PyValueError::new_err(format!(
+            "expected policy length {expected}, got {} and {}",
+            p0_probs.len(),
+            p1_probs.len()
+        )));
+    }
+    let n_bids = game.num_bids();
+    for (p_name, probs) in [("p0_probs", &p0_probs), ("p1_probs", &p1_probs)] {
+        for die in 0..game.num_faces {
+            for lb in 0..=(n_bids as u8) {
+                let base = game.infoset_index(die, lb) * a_dim;
+                let mut sum = 0.0f32;
+                for a in 0..a_dim {
+                    let v = probs[base + a];
+                    if !v.is_finite() || v < 0.0 {
+                        return Err(PyValueError::new_err(format!(
+                            "{p_name}[die={die},lb={lb},a={a}] must be finite and >= 0, got {v}"
+                        )));
+                    }
+                    let legal = if a == game.liar_action() {
+                        lb > 0
+                    } else {
+                        a >= lb as usize && a < n_bids
+                    };
+                    if legal {
+                        sum += v;
+                    }
+                }
+                if (sum - 1.0).abs() > 1e-3 {
+                    return Err(PyValueError::new_err(format!(
+                        "{p_name}[die={die},lb={lb}] legal probs must sum to 1.0 (+/-1e-3), got {sum}"
+                    )));
+                }
+            }
+        }
+    }
+    let policy = TabularPolicy {
+        num_faces,
+        num_actions: a_dim,
+        probs: [p0_probs, p1_probs],
+    };
+    Ok(exact_nash_conv(&game, &policy))
+}
+
+/// GIL-free alternating-turn / single-player GAE and `gamma = 1.0` return targets.
+/// All trajectory buffers are row-major `[num_envs, t_len]`.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+pub fn compute_alternating_gae_z_targets_ptrs(
+    py: Python<'_>,
+    num_envs: usize,
+    t_len: usize,
+    rewards_ptr: usize,
+    values_ptr: usize,
+    dones_ptr: usize,
+    actors_ptr: usize,
+    next_values_ptr: usize,
+    next_actors_ptr: usize,
+    gamma: f32,
+    gae_lambda: f32,
+    out_adv_ptr: usize,
+    out_ret_ptr: usize,
+    out_z_ptr: usize,
+) -> PyResult<()> {
+    let total = checked_mul_usize(num_envs, t_len, "num_envs * t_len")?;
+    let (rew_addr, rew_r) = checked_byte_range::<f32>(rewards_ptr, total, "rewards")?;
+    let (val_addr, val_r) = checked_byte_range::<f32>(values_ptr, total, "values")?;
+    let (done_addr, done_r) = checked_byte_range::<f32>(dones_ptr, total, "dones")?;
+    let (act_addr, act_r) = checked_byte_range::<u8>(actors_ptr, total, "actors")?;
+    let (nv_addr, nv_r) = checked_byte_range::<f32>(next_values_ptr, num_envs, "next_values")?;
+    let (na_addr, na_r) = checked_byte_range::<u8>(next_actors_ptr, num_envs, "next_actors")?;
+    let (adv_addr, adv_r) = checked_byte_range::<f32>(out_adv_ptr, total, "out_adv")?;
+    let (ret_addr, ret_r) = checked_byte_range::<f32>(out_ret_ptr, total, "out_ret")?;
+    let (zt_addr, zt_r) = checked_byte_range::<f32>(out_z_ptr, total, "out_z")?;
+
+    check_disjoint_ranges(
+        &[
+            ("out_adv", adv_r),
+            ("out_ret", ret_r),
+            ("out_z", zt_r),
+        ],
+        &[
+            ("rewards", rew_r),
+            ("values", val_r),
+            ("dones", done_r),
+            ("actors", act_r),
+            ("next_values", nv_r),
+            ("next_actors", na_r),
+        ],
+    )?;
+
+    if total == 0 {
+        return Ok(());
+    }
+
+    py.detach(|| {
+        // SAFETY: All pointers validated non-null, aligned, non-overflowing, and disjoint.
+        unsafe {
+            let rewards = std::slice::from_raw_parts(rew_addr as *const f32, total);
+            let values = std::slice::from_raw_parts(val_addr as *const f32, total);
+            let dones = std::slice::from_raw_parts(done_addr as *const f32, total);
+            let actors = std::slice::from_raw_parts(act_addr as *const u8, total);
+            let next_values = std::slice::from_raw_parts(nv_addr as *const f32, num_envs);
+            let next_actors = std::slice::from_raw_parts(na_addr as *const u8, num_envs);
+            let out_adv = std::slice::from_raw_parts_mut(adv_addr as *mut f32, total);
+            let out_ret = std::slice::from_raw_parts_mut(ret_addr as *mut f32, total);
+            let out_z = std::slice::from_raw_parts_mut(zt_addr as *mut f32, total);
+
+            out_adv
+                .par_chunks_exact_mut(t_len)
+                .zip(out_ret.par_chunks_exact_mut(t_len))
+                .zip(out_z.par_chunks_exact_mut(t_len))
+                .enumerate()
+                .for_each(|(e, ((adv_s, ret_s), z_s))| {
+                    let s0 = e * t_len;
+                    let s1 = s0 + t_len;
+                    compute_alternating_gae_z_targets(
+                        &rewards[s0..s1],
+                        &values[s0..s1],
+                        &dones[s0..s1],
+                        &actors[s0..s1],
+                        next_values[e],
+                        next_actors[e],
+                        gamma,
+                        gae_lambda,
+                        adv_s,
+                        ret_s,
+                        z_s,
+                    );
+                });
+        }
+    });
+    Ok(())
+}
+
 /// GIL-free exact simultaneous-move R-NaD GAE + semi-MDP carry-through + unclamped `z_targets`.
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
@@ -1306,12 +1689,18 @@ pub fn hl_gauss_targets_ptrs(
 #[pymodule(gil_used = true)]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyPokeBatchEnv>()?;
+    m.add_class::<PyLiarsDiceBatchEnv>()?;
     m.add_class::<PyPokeVsBaselineEnv>()?;
     m.add_class::<PyPokeSmSearchEvalEnv>()?;
+    m.add_function(wrap_pyfunction!(
+        compute_alternating_gae_z_targets_ptrs,
+        m
+    )?)?;
     m.add_function(wrap_pyfunction!(
         compute_simultaneous_gae_z_targets_ptrs,
         m
     )?)?;
+    m.add_function(wrap_pyfunction!(liars_dice_exact_nash_conv, m)?)?;
     m.add_function(wrap_pyfunction!(hl_gauss_targets_ptrs, m)?)?;
     Ok(())
 }

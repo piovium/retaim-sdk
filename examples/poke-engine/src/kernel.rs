@@ -656,6 +656,7 @@ impl GameKernel for PokeKernel {
         StepInfo {
             stochastic,
             truncated: state.inner.battle_is_over() == 0.0 && state.turn >= state.max_turns,
+            reward: [0.0; 2],
         }
     }
 

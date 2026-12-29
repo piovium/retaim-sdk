@@ -252,3 +252,65 @@ def compute_simultaneous_gae_z_targets(
         "policy_mask": pol_mask,
         "value_mask": val_mask,
     }
+
+
+def compute_alternating_gae_z_targets(
+    rewards: torch.Tensor,
+    values: torch.Tensor,
+    dones: torch.Tensor,
+    actors: torch.Tensor,
+    next_values: torch.Tensor,
+    next_actors: torch.Tensor,
+    *,
+    gamma: float,
+    gae_lambda: float,
+) -> dict[str, torch.Tensor]:
+    """Rust FFI alternating-turn / single-player GAE + `gamma=1.0` return targets.
+
+    Shapes:
+      - `rewards`, `values`, `dones`, `actors`: `[N, T]` row-major
+      - `next_values`, `next_actors`: `[N]`
+    """
+    if rewards.ndim != 2:
+        raise ValueError(f"Expected rewards shape (N, T), got {tuple(rewards.shape)}")
+    n_envs, t_len = int(rewards.shape[0]), int(rewards.shape[1])
+    for name, tensor, exp in (
+        ("values", values, (n_envs, t_len)),
+        ("dones", dones, (n_envs, t_len)),
+        ("actors", actors, (n_envs, t_len)),
+        ("next_values", next_values, (n_envs,)),
+        ("next_actors", next_actors, (n_envs,)),
+    ):
+        if tuple(tensor.shape) != exp:
+            raise ValueError(f"{name} shape {tuple(tensor.shape)} != expected {exp}")
+    if actors.is_floating_point() or next_actors.is_floating_point():
+        raise ValueError("actors and next_actors must be integer tensors in {0, 1}")
+    if actors.numel() > 0 and (int(actors.min().item()) < 0 or int(actors.max().item()) > 1):
+        raise ValueError("actors values must be in {0, 1}")
+    if next_actors.numel() > 0 and (int(next_actors.min().item()) < 0 or int(next_actors.max().item()) > 1):
+        raise ValueError("next_actors values must be in {0, 1}")
+    r_c = rewards.detach().to(device="cpu", dtype=torch.float32).contiguous()
+    v_c = values.detach().to(device="cpu", dtype=torch.float32).contiguous()
+    d_c = dones.detach().to(device="cpu", dtype=torch.float32).contiguous()
+    a_c = actors.detach().to(device="cpu", dtype=torch.uint8).contiguous()
+    nv_c = next_values.detach().to(device="cpu", dtype=torch.float32).contiguous()
+    na_c = next_actors.detach().to(device="cpu", dtype=torch.uint8).contiguous()
+    out_adv = torch.empty_like(r_c)
+    out_ret = torch.empty_like(r_c)
+    out_z = torch.empty_like(r_c)
+    _native.compute_alternating_gae_z_targets_ptrs(
+        n_envs,
+        t_len,
+        r_c.data_ptr(),
+        v_c.data_ptr(),
+        d_c.data_ptr(),
+        a_c.data_ptr(),
+        nv_c.data_ptr(),
+        na_c.data_ptr(),
+        float(gamma),
+        float(gae_lambda),
+        out_adv.data_ptr(),
+        out_ret.data_ptr(),
+        out_z.data_ptr(),
+    )
+    return {"advantages": out_adv, "returns": out_ret, "z_targets": out_z}

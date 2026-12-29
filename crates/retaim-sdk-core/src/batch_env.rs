@@ -161,7 +161,7 @@ impl<G: GameKernel, S: MatchSpawner<G>, E: ObserverEncoder<G>> BatchEnv<G, S, E>
             let rng = slot_seed(base_seed, i, 0);
             let mut state = spawner.spawn(&game, rng, i, 0);
             let mut r = rng;
-            Self::auto_advance_forced(&game, &mut state, &mut r, 32, &mut scratch);
+            Self::auto_advance_forced(&game, &mut state, &mut r, 32, 1.0, &mut scratch);
             let p0 = spawner.potential(&game, &state, 0);
             let p1 = if game.num_players() > 1 {
                 spawner.potential(&game, &state, 1)
@@ -217,21 +217,26 @@ impl<G: GameKernel, S: MatchSpawner<G>, E: ObserverEncoder<G>> BatchEnv<G, S, E>
 
     /// Auto-step states where every active actor has at most one legal choice,
     /// reusing caller-provided `scratch_mask` (zero heap allocation).
+    /// Returns `(truncated, discounted_auto_reward, auto_discount)` for 1P parity with search.
     fn auto_advance_forced(
         game: &G,
         state: &mut G::State,
         rng: &mut u64,
         max_steps: usize,
+        gamma: f32,
         scratch_mask: &mut [f32],
-    ) -> bool {
+    ) -> (bool, [f32; 2], f32) {
         let mut truncated = false;
+        let is_sp = game.num_players() == 1;
+        let mut rew_acc = [0.0f32; 2];
+        let mut disc = 1.0f32;
         for _ in 0..max_steps {
             if game.is_terminal(state) {
-                return truncated;
+                return (truncated, rew_acc, disc);
             }
             let active = game.active_actors(state);
             if active == 0 {
-                return truncated;
+                return (truncated, rew_acc, disc);
             }
             let mut chosen = [0usize; 2];
             let mut any_choice = false;
@@ -247,11 +252,19 @@ impl<G: GameKernel, S: MatchSpawner<G>, E: ObserverEncoder<G>> BatchEnv<G, S, E>
                 chosen[seat as usize] = scratch_mask.iter().position(|&v| v > 0.5).unwrap_or(0);
             }
             if any_choice {
-                return truncated;
+                return (truncated, rew_acc, disc);
             }
-            truncated |= game.step_joint(state, chosen, rng).truncated;
+            let info = game.step_joint(state, chosen, rng);
+            truncated |= info.truncated;
+            if is_sp {
+                rew_acc[0] += disc * info.reward[0];
+                disc *= gamma;
+            } else {
+                rew_acc[0] += info.reward[0];
+                rew_acc[1] += info.reward[1];
+            }
         }
-        truncated
+        (truncated, rew_acc, disc)
     }
 
     /// Write current observations for all slots into `buf` without advancing state.
@@ -263,7 +276,7 @@ impl<G: GameKernel, S: MatchSpawner<G>, E: ObserverEncoder<G>> BatchEnv<G, S, E>
         let priv_dim = buf.priv_dim;
         let act_dim = buf.action_dim;
 
-        if obs_dim > 0 && tok_dim > 0 && priv_dim > 0 {
+        if obs_dim > 0 && tok_dim > 0 && act_dim > 0 && priv_dim > 0 {
             buf.obs_f32
                 .par_chunks_exact_mut(2 * obs_dim)
                 .zip(buf.token_ids.par_chunks_exact_mut(2 * tok_dim))
@@ -291,8 +304,34 @@ impl<G: GameKernel, S: MatchSpawner<G>, E: ObserverEncoder<G>> BatchEnv<G, S, E>
                         );
                     },
                 );
+        } else if obs_dim > 0 && tok_dim > 0 && act_dim > 0 {
+            // Keep full Rayon parallelism when `priv_dim == 0` (avoiding `par_chunks_exact_mut(0)`).
+            buf.obs_f32
+                .par_chunks_exact_mut(2 * obs_dim)
+                .zip(buf.token_ids.par_chunks_exact_mut(2 * tok_dim))
+                .zip(buf.action_mask.par_chunks_exact_mut(2 * act_dim))
+                .zip(buf.acted_mask.par_chunks_exact_mut(2))
+                .zip(buf.active_mask.par_chunks_exact_mut(2))
+                .enumerate()
+                .for_each(|(i, ((((obs_s, tok_s), mask_s), acted_s), active_s))| {
+                    encode_slot(
+                        &self.game,
+                        &self.encoder,
+                        &self.slots[i].state,
+                        obs_dim,
+                        tok_dim,
+                        0,
+                        act_dim,
+                        obs_s,
+                        tok_s,
+                        mask_s,
+                        &mut [],
+                        acted_s,
+                        active_s,
+                    );
+                });
         } else {
-            // Safe zero-dim fallback (`obs_dim == 0`, `tok_dim == 0`, or `priv_dim == 0`).
+            // Safe zero-dim fallback (`obs_dim == 0`, `tok_dim == 0`, or `act_dim == 0`).
             for i in 0..n {
                 let obs_s = if obs_dim > 0 {
                     &mut buf.obs_f32[i * 2 * obs_dim..(i + 1) * 2 * obs_dim]
@@ -362,13 +401,23 @@ impl<G: GameKernel, S: MatchSpawner<G>, E: ObserverEncoder<G>> BatchEnv<G, S, E>
         let mut was_truncated = info.truncated;
 
         // Reuse `mask_s[..act_dim]` as scratch before `encode_slot` overwrites all of `mask_s`.
-        was_truncated |= Self::auto_advance_forced(
+        let (auto_trunc, auto_rew, auto_disc) = Self::auto_advance_forced(
             game,
             &mut slot.state,
             &mut slot.rng,
             max_auto,
+            gamma,
             &mut mask_s[..act_dim],
         );
+        was_truncated |= auto_trunc;
+
+        let step_rew0 = if n_players == 1 {
+            info.reward[0] + gamma * auto_rew[0]
+        } else {
+            info.reward[0] + auto_rew[0]
+        };
+        let step_rew1 = info.reward[1] + auto_rew[1];
+        let step_rew = [step_rew0, step_rew1];
 
         if game.is_terminal(&slot.state) {
             *done_s = 1.0;
@@ -377,7 +426,14 @@ impl<G: GameKernel, S: MatchSpawner<G>, E: ObserverEncoder<G>> BatchEnv<G, S, E>
                 if seat < n_players {
                     let tv = game.terminal_value(&slot.state, seat as u8);
                     term_s[seat] = tv;
-                    rew_s[seat] = tv - slot.shaping_scale * slot.prev_pot[seat];
+                    // Match `SmWorldSearch` 1P discounting (`r + gamma*auto_rew + gamma*auto_disc*tv`).
+                    let tv_eff = if n_players == 1 {
+                        gamma * auto_disc * tv
+                    } else {
+                        tv
+                    };
+                    rew_s[seat] =
+                        step_rew[seat] + tv_eff - slot.shaping_scale * slot.prev_pot[seat];
                 } else {
                     term_s[seat] = 0.0;
                     rew_s[seat] = 0.0;
@@ -392,6 +448,7 @@ impl<G: GameKernel, S: MatchSpawner<G>, E: ObserverEncoder<G>> BatchEnv<G, S, E>
                 &mut slot.state,
                 &mut slot.rng,
                 max_auto,
+                gamma,
                 &mut mask_s[..act_dim],
             );
             slot.shaping_scale = next_shaping_scale;
@@ -409,7 +466,8 @@ impl<G: GameKernel, S: MatchSpawner<G>, E: ObserverEncoder<G>> BatchEnv<G, S, E>
                 term_s[seat] = 0.0;
                 if seat < n_players {
                     let np = spawner.potential(game, &slot.state, seat as u8);
-                    rew_s[seat] = slot.shaping_scale * (gamma * np - slot.prev_pot[seat]);
+                    rew_s[seat] =
+                        step_rew[seat] + slot.shaping_scale * (gamma * np - slot.prev_pot[seat]);
                     slot.prev_pot[seat] = np;
                 } else {
                     rew_s[seat] = 0.0;
@@ -445,7 +503,7 @@ impl<G: GameKernel, S: MatchSpawner<G>, E: ObserverEncoder<G>> BatchEnv<G, S, E>
         let priv_dim = buf.priv_dim;
         let act_dim = buf.action_dim;
 
-        if obs_dim > 0 && tok_dim > 0 && priv_dim > 0 {
+        if obs_dim > 0 && tok_dim > 0 && act_dim > 0 && priv_dim > 0 {
             let game = &self.game;
             let spawner = &self.spawner;
             let encoder = &self.encoder;
@@ -513,6 +571,77 @@ impl<G: GameKernel, S: MatchSpawner<G>, E: ObserverEncoder<G>> BatchEnv<G, S, E>
                             tok_s,
                             mask_s,
                             priv_s,
+                            acted_s,
+                            active_s,
+                            rew_s,
+                            done_s,
+                            trunc_s,
+                            term_s,
+                        );
+                    },
+                );
+        } else if obs_dim > 0 && tok_dim > 0 && act_dim > 0 {
+            let game = &self.game;
+            let spawner = &self.spawner;
+            let encoder = &self.encoder;
+            let base_seed = self.base_seed;
+            let max_auto = self.max_auto_steps;
+            let gamma = self.shaping_gamma;
+            let shaping_scale = self.shaping_scale;
+
+            // Keep full Rayon parallelism when `priv_dim == 0`.
+            self.slots
+                .par_iter_mut()
+                .zip(actions.par_chunks_exact(2))
+                .zip(buf.obs_f32.par_chunks_exact_mut(2 * obs_dim))
+                .zip(buf.token_ids.par_chunks_exact_mut(2 * tok_dim))
+                .zip(buf.action_mask.par_chunks_exact_mut(2 * act_dim))
+                .zip(buf.acted_mask.par_chunks_exact_mut(2))
+                .zip(buf.active_mask.par_chunks_exact_mut(2))
+                .zip(buf.rewards.par_chunks_exact_mut(2))
+                .zip(buf.dones.par_iter_mut())
+                .zip(buf.truncated.par_iter_mut())
+                .zip(buf.terminal_values.par_chunks_exact_mut(2))
+                .enumerate()
+                .for_each(
+                    |(
+                        i,
+                        (
+                            (
+                                (
+                                    (
+                                        (
+                                            (((((slot, act_pair), obs_s), tok_s), mask_s), acted_s),
+                                            active_s,
+                                        ),
+                                        rew_s,
+                                    ),
+                                    done_s,
+                                ),
+                                trunc_s,
+                            ),
+                            term_s,
+                        ),
+                    )| {
+                        Self::step_one_slot(
+                            i,
+                            slot,
+                            act_pair,
+                            game,
+                            spawner,
+                            encoder,
+                            base_seed,
+                            max_auto,
+                            gamma,
+                            shaping_scale,
+                            obs_dim,
+                            tok_dim,
+                            0,
+                            act_dim,
+                            obs_s,
+                            tok_s,
+                            mask_s,
+                            &mut [],
                             acted_s,
                             active_s,
                             rew_s,
@@ -629,6 +758,7 @@ mod tests {
             StepInfo {
                 stochastic: false,
                 truncated: trunc,
+                reward: [0.0; 2],
             }
         }
     }
@@ -825,5 +955,111 @@ mod tests {
         // Next episode spawned after reset uses latched scale 0.0.
         env1.step_into(&[0; 2], &mut buf1);
         assert_eq!(buf1.rewards[0], 0.0);
+    }
+
+    #[test]
+    fn priv_dim_zero_parallel_matches_sequential_and_propagates_step_reward() {
+        struct RewardKernel;
+        impl GameKernel for RewardKernel {
+            type State = ToyState;
+            fn num_players(&self) -> u8 {
+                1
+            }
+            fn turn_mode(&self) -> TurnMode {
+                TurnMode::SinglePlayer
+            }
+            fn action_space_size(&self) -> usize {
+                2
+            }
+            fn active_actors(&self, s: &Self::State) -> u8 {
+                if s.done { 0 } else { 0b01 }
+            }
+            fn is_terminal(&self, s: &Self::State) -> bool {
+                s.done
+            }
+            fn terminal_value(&self, _s: &Self::State, _p: u8) -> f32 {
+                0.25
+            }
+            fn legal_mask_into(&self, _s: &Self::State, _p: u8, out: &mut [f32]) -> usize {
+                out.fill(1.0);
+                2
+            }
+            fn step_joint(&self, s: &mut Self::State, _a: [usize; 2], _rng: &mut u64) -> StepInfo {
+                s.step += 1;
+                if s.step >= 2 {
+                    s.done = true;
+                }
+                StepInfo {
+                    stochastic: false,
+                    truncated: false,
+                    reward: [0.5, 0.0],
+                }
+            }
+        }
+        struct RSpawner;
+        impl MatchSpawner<RewardKernel> for RSpawner {
+            fn spawn(&self, _g: &RewardKernel, _seed: u64, _s: usize, _e: usize) -> ToyState {
+                ToyState {
+                    step: 0,
+                    done: false,
+                }
+            }
+        }
+        struct REncoder(ObsLayout);
+        impl ObserverEncoder<RewardKernel> for REncoder {
+            fn layout(&self) -> ObsLayout {
+                self.0
+            }
+            fn encode_public(
+                &self,
+                _g: &RewardKernel,
+                s: &ToyState,
+                _obs: u8,
+                out_obs: &mut [f32],
+                out_tok: &mut [i32],
+                action_mask: &mut [f32],
+            ) -> usize {
+                out_obs.fill(s.step as f32);
+                out_tok.fill(1);
+                action_mask.fill(1.0);
+                action_mask.len()
+            }
+            fn encode_privileged(
+                &self,
+                _g: &RewardKernel,
+                _s: &ToyState,
+                _obs: u8,
+                out_priv: &mut [f32],
+            ) {
+                out_priv.fill(0.0);
+            }
+        }
+        let enc = REncoder(ObsLayout {
+            global_dim: 4,
+            core_tokens: 2,
+            ctx_tokens: 0,
+            token_feat_dim: 2,
+            vocab_size: 32,
+            priv_dim: 0,
+            action_dim: 2,
+            belief_dim: 0,
+        });
+        let mut env = BatchEnv::new(RewardKernel, RSpawner, enc, 8, 77);
+        let mut buf = StepBuffers::allocate(8, &env.encoder);
+        env.observe_into(&mut buf);
+        assert_eq!(buf.priv_f32.len(), 0);
+        // Step 1: non-terminal step reward 0.5.
+        env.step_into(&[0; 16], &mut buf);
+        for i in 0..8 {
+            assert!((buf.rewards[i * 2] - 0.5).abs() < 1e-6);
+            assert_eq!(buf.rewards[i * 2 + 1], 0.0);
+            assert_eq!(buf.dones[i], 0.0);
+        }
+        // Step 2: terminal step reward 0.5 + terminal_value 0.25 = 0.75.
+        env.step_into(&[0; 16], &mut buf);
+        for i in 0..8 {
+            assert!((buf.rewards[i * 2] - 0.75).abs() < 1e-6);
+            assert_eq!(buf.dones[i], 1.0);
+        }
     }
 }

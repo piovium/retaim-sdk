@@ -14,9 +14,10 @@ import copy
 import json
 import math
 import time
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 import torch
 import torch.nn.functional as F
@@ -41,7 +42,11 @@ from .spot_ops import (
     load_optimizer_safetensors,
     write_json_atomic,
 )
-from .targets import compute_simultaneous_gae_z_targets, hl_gauss_targets
+from .targets import (
+    compute_alternating_gae_z_targets,
+    compute_simultaneous_gae_z_targets,
+    hl_gauss_targets,
+)
 
 
 @dataclass
@@ -384,20 +389,110 @@ def _snapshot_pool_state(pool: PfspPool) -> dict[str, Any]:
     }
 
 
-class RetaimTrainer:
-    """Simultaneous-move RL trainer over `PyPokeBatchEnv`."""
+def _bucket_pad_forward(
+    fn: Any,
+    obs: torch.Tensor,
+    tok: torch.Tensor,
+    mask: torch.Tensor,
+    priv: torch.Tensor | None = None,
+    *,
+    bucket: int = 256,
+    enable: bool = False,
+    **kwargs: Any,
+) -> dict[str, torch.Tensor]:
+    """Pad batch dimension to a multiple of `bucket` (repeating row 0) to prevent Dynamo recompiles.
 
-    def __init__(self, cfg: TrainConfig) -> None:
+    Slices all batch-shaped outputs back to `[:actual_b]` so dummy rows contribute zero loss/grad.
+    """
+    actual_b = int(obs.shape[0])
+    if not enable or actual_b == 0:
+        return fn(obs, tok, mask, priv, **kwargs) if priv is not None else fn(obs, tok, mask, **kwargs)
+    target_b = ((actual_b + bucket - 1) // bucket) * bucket
+    if target_b == actual_b:
+        return fn(obs, tok, mask, priv, **kwargs) if priv is not None else fn(obs, tok, mask, **kwargs)
+    pad = target_b - actual_b
+    obs_p = torch.cat((obs, obs[:1].expand(pad, *obs.shape[1:])), dim=0)
+    tok_p = torch.cat((tok, tok[:1].expand(pad, *tok.shape[1:])), dim=0)
+    mask_p = torch.cat((mask, mask[:1].expand(pad, *mask.shape[1:])), dim=0)
+    if priv is not None:
+        priv_p = torch.cat((priv, priv[:1].expand(pad, *priv.shape[1:])), dim=0)
+        out = fn(obs_p, tok_p, mask_p, priv_p, **kwargs)
+    else:
+        out = fn(obs_p, tok_p, mask_p, **kwargs)
+    return {
+        k: (v[:actual_b] if (isinstance(v, torch.Tensor) and v.ndim >= 1 and int(v.shape[0]) == target_b) else v)
+        for k, v in out.items()
+    }
+
+
+class VectorEnv(Protocol):
+    """Minimal zero-copy pointer environment protocol accepted by `RetaimTrainer`."""
+
+    def layout(self) -> dict[str, int]: ...
+    def turn_mode(self) -> str: ...
+    def num_players(self) -> int: ...
+    def set_shaping_scale(self, scale: float) -> None: ...
+    def observe_into_ptrs(
+        self,
+        obs_ptr: int,
+        tok_ptr: int,
+        mask_ptr: int,
+        priv_ptr: int,
+        acted_ptr: int,
+        active_ptr: int,
+    ) -> None: ...
+    def step_into_ptrs(
+        self,
+        actions_ptr: int,
+        obs_ptr: int,
+        tok_ptr: int,
+        mask_ptr: int,
+        priv_ptr: int,
+        acted_ptr: int,
+        active_ptr: int,
+        rewards_ptr: int,
+        dones_ptr: int,
+        truncated_ptr: int,
+        term_vals_ptr: int,
+    ) -> None: ...
+
+
+class RetaimTrainer:
+    """Multi-mode (`simultaneous`, `alternating`, `single_player`) RL trainer."""
+
+    def __init__(
+        self,
+        cfg: TrainConfig,
+        *,
+        env: VectorEnv | None = None,
+        env_factory: Callable[[int, float], VectorEnv] | None = None,
+    ) -> None:
         self.cfg = cfg
+        self._env_factory = env_factory
         torch.manual_seed(cfg.seed)
         self.device = torch.device(cfg.device)
         self.use_amp = bool(cfg.amp_bf16 and self.device.type == "cuda")
         self.use_pin = self.device.type == "cuda"
+        self.use_bucket_pad = bool(cfg.compile_mode != "none" and self.device.type == "cuda")
         if self.device.type == "cuda":
             torch.set_float32_matmul_precision("high")
 
-        self.env = _native.PyPokeBatchEnv(
-            cfg.num_envs, cfg.seed, cfg.max_turns, cfg.gamma, _shaping_scale_at(1, cfg.total_updates, cfg.shaping_scale_init, cfg.shaping_decay_frac)
+        init_shaping = _shaping_scale_at(
+            1, cfg.total_updates, cfg.shaping_scale_init, cfg.shaping_decay_frac
+        )
+        if env is not None:
+            self.env: VectorEnv = env
+        elif env_factory is not None:
+            self.env = env_factory(cfg.seed, init_shaping)
+        else:
+            self.env = _native.PyPokeBatchEnv(
+                cfg.num_envs, cfg.seed, cfg.max_turns, cfg.gamma, init_shaping
+            )
+        self.turn_mode = str(self.env.turn_mode()) if hasattr(self.env, "turn_mode") else "simultaneous"
+        if self.turn_mode not in ("simultaneous", "alternating", "single_player"):
+            raise ValueError(f"Unsupported turn_mode: {self.turn_mode!r}")
+        self.num_players = int(self.env.num_players()) if hasattr(self.env, "num_players") else (
+            1 if self.turn_mode == "single_player" else 2
         )
         self.layout = self.env.layout()
         self.net_cfg = PlainCoreCtxConfig.from_layout(
@@ -423,13 +518,23 @@ class RetaimTrainer:
         self._net_train_fn: Any = self.net
         self._net_ppg_fn: Any = self.net
         if cfg.compile_mode != "none" and self.device.type == "cuda":
-            self._net_rollout_fn = torch.compile(self.net, mode=cfg.compile_mode)
+            self._net_rollout_fn = torch.compile(
+                self.net,
+                mode=cfg.compile_mode,
+                dynamic=(self.turn_mode == "alternating"),
+            )
             self._opp_rollout_fn = torch.compile(self.pfsp_opp_net, mode=cfg.compile_mode)
             self._reg_fn = torch.compile(self.reg_net, mode=cfg.compile_mode, dynamic=True)
             self._net_train_fn = torch.compile(self.net, mode=cfg.compile_mode, dynamic=True)
             self._net_ppg_fn = torch.compile(self.net, mode=cfg.compile_mode, dynamic=True)
 
-        self.split = SimultaneousRolloutSplit(cfg.num_envs, cfg.pfsp_frac)
+        eff_pfsp_frac = 0.0 if self.turn_mode == "single_player" else cfg.pfsp_frac
+        self.split = SimultaneousRolloutSplit(cfg.num_envs, eff_pfsp_frac)
+        if self.turn_mode == "single_player":
+            self.split.learner_seat_mask[:, 1] = False
+            self.split.learner_flat_idx = torch.arange(0, 2 * cfg.num_envs, 2, dtype=torch.long)
+            self.split.opp_flat_idx = torch.empty((0,), dtype=torch.long)
+            self.split.n_learner_rows = cfg.num_envs
         self._l_idx_dev = self.split.learner_flat_idx.to(self.device)
         self._o_idx_dev = self.split.opp_flat_idx.to(self.device)
         self.pfsp_pool = PfspPool(seed=cfg.seed + 17)
@@ -486,6 +591,7 @@ class RetaimTrainer:
         self._rb_mask = torch.empty((t_len, n, 2, c.action_dim), dtype=torch.float32)
         self._rb_priv = torch.empty((t_len, n, 2, c.priv_dim), dtype=torch.float32)
         self._rb_acted = torch.empty((t_len, n, 2), dtype=torch.float32)
+        self._rb_active = torch.empty((t_len, n, 2), dtype=torch.float32)
         self._rb_act = torch.empty((t_len, n, 2), dtype=torch.int64)
         self._rb_old_lp = torch.empty((t_len, n, 2), dtype=torch.float32)
         self._rb_val = torch.empty((t_len, n, 2), dtype=torch.float32)
@@ -574,18 +680,27 @@ class RetaimTrainer:
         o_idx = self._o_idx_dev
         nb = self.use_pin
 
-        obs_d = obs_2.view(2 * n, -1).to(self.device, non_blocking=nb)
-        tok_d = tok_2.view(2 * n, -1).to(self.device, non_blocking=nb)
-        mask_d = mask_2.view(2 * n, -1).to(self.device, non_blocking=nb)
-        priv_d = priv_2.view(2 * n, -1).to(self.device, non_blocking=nb)
+        obs_d = obs_2.reshape(2 * n, self.net_cfg.obs_f32_dim).to(self.device, non_blocking=nb)
+        tok_d = tok_2.reshape(2 * n, self.net_cfg.num_tokens).to(self.device, non_blocking=nb)
+        mask_d = mask_2.reshape(2 * n, self.net_cfg.action_dim).to(self.device, non_blocking=nb)
+        has_priv = self.net_cfg.priv_dim > 0
+        priv_d = (
+            priv_2.reshape(2 * n, self.net_cfg.priv_dim).to(self.device, non_blocking=nb)
+            if has_priv
+            else None
+        )
 
         with torch.no_grad():
             lo = obs_d.index_select(0, l_idx)
             lt = tok_d.index_select(0, l_idx)
             lm = mask_d.index_select(0, l_idx)
-            lpv = priv_d.index_select(0, l_idx)
+            lpv = priv_d.index_select(0, l_idx) if priv_d is not None else None
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.use_amp):
-                out_l = self._net_rollout_fn(lo, lt, lm, lpv)
+                out_l = (
+                    self._net_rollout_fn(lo, lt, lm, lpv)
+                    if lpv is not None
+                    else self._net_rollout_fn(lo, lt, lm)
+                )
             log_p_l, _ = _masked_log_probs_and_entropy(out_l["logits"], lm)
             probs_l = _masked_probs(log_p_l, lm)
             sampled_l = torch.multinomial(probs_l, num_samples=1).squeeze(-1)
@@ -606,6 +721,16 @@ class RetaimTrainer:
                 probs_o = _masked_probs(log_p_o, om)
                 sampled_o = torch.multinomial(probs_o, num_samples=1).squeeze(-1)
                 self._dev_act[t].index_copy_(0, o_idx, sampled_o)
+                if self.turn_mode == "alternating":
+                    # Populate learner-critic values on opponent-turn PFSP rows for exact alternating GAE.
+                    opv = priv_d.index_select(0, o_idx) if priv_d is not None else None
+                    with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.use_amp):
+                        out_ov = (
+                            self._net_rollout_fn(oo, ot, om, opv)
+                            if opv is not None
+                            else self._net_rollout_fn(oo, ot, om)
+                        )
+                    self._dev_val[t].index_copy_(0, o_idx, out_ov["v_crit"].float())
 
         self._act_cpu.copy_(self._dev_act[t].view(n, 2).to("cpu"))
 
@@ -626,6 +751,7 @@ class RetaimTrainer:
             self._rb_mask[t].copy_(self._mask_cpu)
             self._rb_priv[t].copy_(self._priv_cpu)
             self._rb_acted[t].copy_(self._acted_cpu)
+            self._rb_active[t].copy_(self._active_cpu)
 
             self._sample_rollout_step_into(
                 t, self._obs_cpu, self._tok_cpu, self._mask_cpu, self._priv_cpu
@@ -675,30 +801,38 @@ class RetaimTrainer:
         # Post-rollout batched `reg_net` KL on self-play envs only (chunked on `t` to avoid huge copy).
         self._rb_kl.zero_()
         n_sp = self.split.n_sp
-        if n_sp > 0:
+        if n_sp > 0 and self.turn_mode != "single_player":
             rows_per_t = n_sp * 2
             t_step = max(1, 8192 // max(1, rows_per_t))
             with torch.no_grad():
                 for t_s in range(0, t_len, t_step):
                     t_e = min(t_len, t_s + t_step)
                     n_rows = (t_e - t_s) * rows_per_t
-                    ro = self._rb_obs[t_s:t_e, :n_sp].reshape(n_rows, -1).to(self.device, non_blocking=nb)
-                    rt = self._rb_tok[t_s:t_e, :n_sp].reshape(n_rows, -1).to(self.device, non_blocking=nb)
-                    rm = self._rb_mask[t_s:t_e, :n_sp].reshape(n_rows, -1).to(self.device, non_blocking=nb)
-                    rl = self._rb_logits[t_s:t_e, :n_sp].reshape(n_rows, -1).to(self.device, non_blocking=nb)
+                    ro = self._rb_obs[t_s:t_e, :n_sp].reshape(n_rows, self.net_cfg.obs_f32_dim).to(self.device, non_blocking=nb)
+                    rt = self._rb_tok[t_s:t_e, :n_sp].reshape(n_rows, self.net_cfg.num_tokens).to(self.device, non_blocking=nb)
+                    rm = self._rb_mask[t_s:t_e, :n_sp].reshape(n_rows, self.net_cfg.action_dim).to(self.device, non_blocking=nb)
+                    rl = self._rb_logits[t_s:t_e, :n_sp].reshape(n_rows, self.net_cfg.action_dim).to(self.device, non_blocking=nb)
                     with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.use_amp):
-                        reg_out = self._reg_fn(ro, rt, rm)
+                        reg_out = _bucket_pad_forward(
+                            self._reg_fn, ro, rt, rm, enable=self.use_bucket_pad
+                        )
                     kl_chunk = _masked_kl(rl, reg_out["logits"], rm).to("cpu", dtype=torch.float32)
                     self._rb_kl[t_s:t_e, :n_sp].copy_(kl_chunk.view(t_e - t_s, n_sp, 2))
 
         last_vals = torch.zeros((n, 2), dtype=torch.float32)
         with torch.no_grad():
-            lo = self._obs_cpu.view(2 * n, -1).to(self.device, non_blocking=nb)
-            lt = self._tok_cpu.view(2 * n, -1).to(self.device, non_blocking=nb)
-            lm = self._mask_cpu.view(2 * n, -1).to(self.device, non_blocking=nb)
-            lpv = self._priv_cpu.view(2 * n, -1).to(self.device, non_blocking=nb)
+            lo = self._obs_cpu.reshape(2 * n, self.net_cfg.obs_f32_dim).to(self.device, non_blocking=nb)
+            lt = self._tok_cpu.reshape(2 * n, self.net_cfg.num_tokens).to(self.device, non_blocking=nb)
+            lm = self._mask_cpu.reshape(2 * n, self.net_cfg.action_dim).to(self.device, non_blocking=nb)
+            lpv = (
+                self._priv_cpu.reshape(2 * n, self.net_cfg.priv_dim).to(self.device, non_blocking=nb)
+                if self.net_cfg.priv_dim > 0
+                else None
+            )
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.use_amp):
-                out_last = self._net_train_fn(lo, lt, lm, lpv)
+                out_last = _bucket_pad_forward(
+                    self._net_train_fn, lo, lt, lm, lpv, enable=self.use_bucket_pad
+                )
             last_vals.copy_(out_last["v_crit"].to("cpu", dtype=torch.float32).view(n, 2))
 
         trunc_rate = (trunc_total / done_total) if done_total > 0.0 else 0.0
@@ -728,53 +862,120 @@ class RetaimTrainer:
 
         last_vals, trunc_rate = self._collect_rollout()
 
-        # Zero R-NaD KL penalty on PFSP envs so learner advantages stay on the exact zero-sum scale.
-        kl_for_gae = self._rb_kl
-
-        tgt = compute_simultaneous_gae_z_targets(
-            self._rb_rew,
-            kl_for_gae,
-            self._rb_val,
-            self._rb_done,
-            self._rb_acted,
-            last_vals,
-            last_vals,
-            rnad_eta=cur_rnad_eta,
-            gamma=cfg.gamma,
-            gae_lambda=cfg.gae_lambda,
-        )
-
         t_len, n = cfg.rollout_len, cfg.num_envs
         s_cnt = 2 * n
         learner_mask_2 = self.split.learner_seat_mask.unsqueeze(0).expand(t_len, n, 2).float()
-        keep_mask = (tgt["policy_mask"] * learner_mask_2).view(t_len, s_cnt)
         done_s = self._rb_done.unsqueeze(-1).expand(t_len, n, 2).reshape(t_len, s_cnt)
         term_s = self._rb_term.view(t_len, s_cnt)
-        pure_z_s = _compute_pure_mc_targets(done_s, term_s)
+
+        if self.turn_mode == "simultaneous":
+            tgt = compute_simultaneous_gae_z_targets(
+                self._rb_rew,
+                self._rb_kl,
+                self._rb_val,
+                self._rb_done,
+                self._rb_acted,
+                last_vals,
+                last_vals,
+                rnad_eta=cur_rnad_eta,
+                gamma=cfg.gamma,
+                gae_lambda=cfg.gae_lambda,
+            )
+            keep_mask = (tgt["policy_mask"] * learner_mask_2).view(t_len, s_cnt)
+            pure_z_s = _compute_pure_mc_targets(done_s, term_s)
+        elif self.turn_mode == "single_player":
+            cur_rnad_eta = 0.0
+            rew_nt = self._rb_rew[:, :, 0].transpose(0, 1).contiguous()
+            val_nt = self._rb_val[:, :, 0].transpose(0, 1).contiguous()
+            done_nt = self._rb_done.transpose(0, 1).contiguous()
+            actors_nt = torch.zeros((n, t_len), dtype=torch.uint8)
+            next_vals_n = last_vals[:, 0].contiguous()
+            next_actors_n = torch.zeros((n,), dtype=torch.uint8)
+            alt = compute_alternating_gae_z_targets(
+                rew_nt,
+                val_nt,
+                done_nt,
+                actors_nt,
+                next_vals_n,
+                next_actors_n,
+                gamma=cfg.gamma,
+                gae_lambda=cfg.gae_lambda,
+            )
+            adv_3 = torch.zeros((t_len, n, 2), dtype=torch.float32)
+            ret_3 = torch.zeros((t_len, n, 2), dtype=torch.float32)
+            z_3 = torch.zeros((t_len, n, 2), dtype=torch.float32)
+            adv_3[:, :, 0] = alt["advantages"].transpose(0, 1)
+            ret_3[:, :, 0] = alt["returns"].transpose(0, 1)
+            z_3[:, :, 0] = alt["z_targets"].transpose(0, 1)
+            tgt = {"advantages": adv_3, "returns": ret_3}
+            keep_mask = (self._rb_acted * learner_mask_2).view(t_len, s_cnt)
+            # Preserve dense `StepInfo.reward` targets on 1P POMDP.
+            pure_z_s = z_3.view(t_len, s_cnt)
+        else:
+            # Alternating 2-player zero-sum game: extract active-seat sequences `[N, T]`.
+            actors_tn = (self._rb_active[:, :, 1] > 0.5).to(torch.uint8)
+            a_idx = actors_tn.long().unsqueeze(-1)
+            rew_tn = self._rb_rew.gather(-1, a_idx).squeeze(-1)
+            val_tn = self._rb_val.gather(-1, a_idx).squeeze(-1)
+            if cur_rnad_eta > 0.0:
+                kl_tn = self._rb_kl.gather(-1, a_idx).squeeze(-1)
+                rew_tn = rew_tn - cur_rnad_eta * kl_tn
+            next_actors_n = (self._active_cpu[:, 1] > 0.5).to(torch.uint8)
+            next_vals_n = last_vals.gather(-1, next_actors_n.long().unsqueeze(-1)).squeeze(-1)
+            alt = compute_alternating_gae_z_targets(
+                rew_tn.transpose(0, 1).contiguous(),
+                val_tn.transpose(0, 1).contiguous(),
+                self._rb_done.transpose(0, 1).contiguous(),
+                actors_tn.transpose(0, 1).contiguous(),
+                next_vals_n.contiguous(),
+                next_actors_n.contiguous(),
+                gamma=cfg.gamma,
+                gae_lambda=cfg.gae_lambda,
+            )
+            adv_3 = torch.zeros((t_len, n, 2), dtype=torch.float32)
+            ret_3 = torch.zeros((t_len, n, 2), dtype=torch.float32)
+            adv_3.scatter_(-1, a_idx, alt["advantages"].transpose(0, 1).unsqueeze(-1))
+            ret_3.scatter_(-1, a_idx, alt["returns"].transpose(0, 1).unsqueeze(-1))
+            tgt = {"advantages": adv_3, "returns": ret_3}
+            keep_mask = (self._rb_acted * self._rb_active * learner_mask_2).view(t_len, s_cnt)
+            pure_z_s = _compute_pure_mc_targets(done_s, term_s)
 
         is_ppg_update = cfg.ppg_every > 0 and (update % cfg.ppg_every == 0)
         drain_now = is_ppg_update or (cfg.ppg_every == 0)
-        in_grounded, ready_batch, mc_stats = self.deferred_mc.ingest_rollout(
-            payload={
-                "obs": self._rb_obs.view(t_len, s_cnt, -1),
-                "tok": self._rb_tok.view(t_len, s_cnt, -1),
-                "mask": self._rb_mask.view(t_len, s_cnt, -1),
-                "priv": self._rb_priv.view(t_len, s_cnt, -1),
-            },
-            keep_mask=keep_mask,
-            done=done_s,
-            terminal_values=term_s,
-            drain_ready=drain_now,
-        )
+        if self.turn_mode == "single_player":
+            # Dense 1P rewards use bootstrapped `z_targets` directly rather than terminal-only DeferredMcBuffer.
+            in_grounded = keep_mask.clone()
+            ready_batch = None
+            mc_stats = {
+                "in_grounded": int(in_grounded.sum().item()),
+                "deferred_drained": 0,
+                "pending_steps": 0,
+                "ready_steps": 0,
+            }
+        else:
+            mc_payload: dict[str, torch.Tensor] = {
+                "obs": self._rb_obs.reshape(t_len, s_cnt, self.net_cfg.obs_f32_dim),
+                "tok": self._rb_tok.reshape(t_len, s_cnt, self.net_cfg.num_tokens),
+                "mask": self._rb_mask.reshape(t_len, s_cnt, self.net_cfg.action_dim),
+            }
+            if self.net_cfg.priv_dim > 0:
+                mc_payload["priv"] = self._rb_priv.reshape(t_len, s_cnt, self.net_cfg.priv_dim)
+            in_grounded, ready_batch, mc_stats = self.deferred_mc.ingest_rollout(
+                payload=mc_payload,
+                keep_mask=keep_mask,
+                done=done_s,
+                terminal_values=term_s,
+                drain_ready=drain_now,
+            )
 
         keep_idx = torch.nonzero(keep_mask.view(-1) > 0.5, as_tuple=False).flatten()
         if keep_idx.numel() == 0:
             return {"update": update, "skipped": True, "mc_stats": mc_stats}
 
-        obs_l = self._rb_obs.view(t_len * s_cnt, -1)[keep_idx]
-        tok_l = self._rb_tok.view(t_len * s_cnt, -1)[keep_idx]
-        mask_l = self._rb_mask.view(t_len * s_cnt, -1)[keep_idx]
-        priv_l = self._rb_priv.view(t_len * s_cnt, -1)[keep_idx]
+        obs_l = self._rb_obs.reshape(t_len * s_cnt, self.net_cfg.obs_f32_dim)[keep_idx]
+        tok_l = self._rb_tok.reshape(t_len * s_cnt, self.net_cfg.num_tokens)[keep_idx]
+        mask_l = self._rb_mask.reshape(t_len * s_cnt, self.net_cfg.action_dim)[keep_idx]
+        priv_l = self._rb_priv.reshape(t_len * s_cnt, self.net_cfg.priv_dim)[keep_idx]
         act_l = self._rb_act.view(t_len * s_cnt)[keep_idx]
         old_lp_l = self._rb_old_lp.view(t_len * s_cnt)[keep_idx]
         adv_l = tgt["advantages"].view(t_len * s_cnt)[keep_idx]
@@ -787,15 +988,15 @@ class RetaimTrainer:
         if cfg.ppg_every > 0 and not is_ppg_update:
             g_idx_cpu = torch.nonzero(grounded_l > 0.5, as_tuple=False).flatten()
             if g_idx_cpu.numel() > 0:
-                self.deferred_mc.enqueue_ready(
-                    {
-                        "obs": obs_l[g_idx_cpu],
-                        "tok": tok_l[g_idx_cpu],
-                        "mask": mask_l[g_idx_cpu],
-                        "priv": priv_l[g_idx_cpu],
-                        "z_mc": z_l[g_idx_cpu],
-                    }
-                )
+                enq_batch: dict[str, torch.Tensor] = {
+                    "obs": obs_l[g_idx_cpu],
+                    "tok": tok_l[g_idx_cpu],
+                    "mask": mask_l[g_idx_cpu],
+                    "z_mc": z_l[g_idx_cpu],
+                }
+                if self.net_cfg.priv_dim > 0:
+                    enq_batch["priv"] = priv_l[g_idx_cpu]
+                self.deferred_mc.enqueue_ready(enq_batch)
 
         adv_std = adv_l.std(unbiased=False)
         adv_norm = (adv_l - adv_l.mean()) / adv_std.clamp_min(1e-6) if adv_l.numel() > 1 else torch.zeros_like(adv_l)
@@ -807,7 +1008,7 @@ class RetaimTrainer:
         obs_d = obs_l.to(self.device, non_blocking=nb)
         tok_d = tok_l.to(self.device, non_blocking=nb)
         mask_d = mask_l.to(self.device, non_blocking=nb)
-        priv_d = priv_l.to(self.device, non_blocking=nb)
+        priv_d = priv_l.to(self.device, non_blocking=nb) if self.net_cfg.priv_dim > 0 else None
         act_d = act_l.to(self.device, non_blocking=nb)
         old_lp_d = old_lp_l.to(self.device, non_blocking=nb)
         adv_d = adv_norm.to(self.device, non_blocking=nb)
@@ -816,16 +1017,14 @@ class RetaimTrainer:
         grounded_d = grounded_l.to(self.device, non_blocking=nb)
 
         if update == 1:
-            preflight_ratio_probe(
-                self.net,
-                {
-                    "obs_f32": obs_d[: min(16, obs_d.shape[0])],
-                    "token_ids": tok_d[: min(16, tok_d.shape[0])],
-                    "action_mask": mask_d[: min(16, mask_d.shape[0])],
-                    "priv_f32": priv_d[: min(16, priv_d.shape[0])],
-                },
-                is_amp=self.use_amp,
-            )
+            probe_batch: dict[str, torch.Tensor] = {
+                "obs_f32": obs_d[: min(16, obs_d.shape[0])],
+                "token_ids": tok_d[: min(16, tok_d.shape[0])],
+                "action_mask": mask_d[: min(16, mask_d.shape[0])],
+            }
+            if priv_d is not None:
+                probe_batch["priv_f32"] = priv_d[: min(16, priv_d.shape[0])]
+            preflight_ratio_probe(self.net, probe_batch, is_amp=self.use_amp)
 
         self.net.eval()
         m = int(keep_idx.numel())
@@ -848,7 +1047,7 @@ class RetaimTrainer:
                 bo = obs_d[b]
                 bt = tok_d[b]
                 bm = mask_d[b]
-                bp = priv_d[b]
+                bp = priv_d[b] if priv_d is not None else None
                 ba = act_d[b]
                 bolp = old_lp_d[b]
                 badv = adv_d[b]
@@ -860,7 +1059,15 @@ class RetaimTrainer:
                     opt.zero_grad(set_to_none=True)
 
                 with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.use_amp):
-                    out = self._net_train_fn(bo, bt, bm, bp, return_trunk_rms=True)
+                    out = _bucket_pad_forward(
+                        self._net_train_fn,
+                        bo,
+                        bt,
+                        bm,
+                        bp,
+                        enable=self.use_bucket_pad,
+                        return_trunk_rms=True,
+                    )
                 log_p, ent = _masked_log_probs_and_entropy(out["logits"], bm)
                 new_lp = log_p.gather(-1, ba.unsqueeze(-1)).squeeze(-1)
                 log_ratio = (new_lp - bolp).clamp(-10.0, 10.0)
@@ -918,11 +1125,11 @@ class RetaimTrainer:
         ppg_loss_val = 0.0
         if is_ppg_update:
             ppg_loss_val = self._run_ppg_phase(
-                obs_l, tok_l, mask_l, z_l, grounded_l, ready_batch, epochs=cfg.ppg_epochs
+                obs_l, tok_l, mask_l, priv_l, z_l, grounded_l, ready_batch, epochs=cfg.ppg_epochs
             )
         elif cfg.ppg_every == 0 and ready_batch is not None:
             ppg_loss_val = self._run_ppg_phase(
-                obs_l, tok_l, mask_l, z_l, torch.zeros_like(grounded_l), ready_batch, epochs=1
+                obs_l, tok_l, mask_l, priv_l, z_l, torch.zeros_like(grounded_l), ready_batch, epochs=1
             )
 
         ema_d = _ema_decay_at(update, cfg.total_updates, cfg)
@@ -968,9 +1175,10 @@ class RetaimTrainer:
         ok, msg = self.gate.check_pg_loss_window(update, metrics["pg_loss"])
         if not ok:
             raise RuntimeError(f"HealthGate Gate 4 failed: {msg}")
-        ok, msg = self.gate.check_seat_symmetry(self.sp_s0_wins, self.sp_done)
-        if not ok:
-            raise RuntimeError(f"HealthGate Gate 5 failed: {msg}")
+        if self.turn_mode != "single_player":
+            ok, msg = self.gate.check_seat_symmetry(self.sp_s0_wins, self.sp_done)
+            if not ok:
+                raise RuntimeError(f"HealthGate Gate 5 failed: {msg}")
         return metrics
 
     def _run_ppg_phase(
@@ -978,30 +1186,40 @@ class RetaimTrainer:
         obs_l: torch.Tensor,
         tok_l: torch.Tensor,
         mask_l: torch.Tensor,
+        priv_l: torch.Tensor,
         z_l: torch.Tensor,
         grounded_l: torch.Tensor,
         ready_batch: dict[str, torch.Tensor] | None,
         *,
         epochs: int,
     ) -> float:
+        use_priv = self.net_cfg.priv_dim > 0 and self.net.has_priv_critic
         g_idx = torch.nonzero(grounded_l > 0.5, as_tuple=False).flatten()
-        parts_obs, parts_tok, parts_mask, parts_z = [], [], [], []
+        parts_obs, parts_tok, parts_mask, parts_priv, parts_z = [], [], [], [], []
         if g_idx.numel() > 0:
             parts_obs.append(obs_l[g_idx])
             parts_tok.append(tok_l[g_idx])
             parts_mask.append(mask_l[g_idx])
             parts_z.append(z_l[g_idx])
+            if use_priv:
+                parts_priv.append(priv_l[g_idx])
         if ready_batch is not None:
             parts_obs.append(ready_batch["obs"])
             parts_tok.append(ready_batch["tok"])
             parts_mask.append(ready_batch["mask"])
             parts_z.append(ready_batch["z_mc"])
+            if use_priv:
+                if "priv" in ready_batch:
+                    parts_priv.append(ready_batch["priv"])
+                else:
+                    use_priv = False
         if not parts_obs:
             return 0.0
 
         p_obs = torch.cat(parts_obs, dim=0)
         p_tok = torch.cat(parts_tok, dim=0)
         p_mask = torch.cat(parts_mask, dim=0)
+        p_priv = torch.cat(parts_priv, dim=0) if use_priv else None
         p_z = torch.cat(parts_z, dim=0)
         p_z_hl = hl_gauss_targets(p_z, num_bins=self.net_cfg.hl_bins, sigma=self.net_cfg.hl_sigma)
 
@@ -1013,21 +1231,25 @@ class RetaimTrainer:
 
         old_chunk = max(1, min(mb_sz, micro_bsz))
         stage_on_gpu = self.device.type == "cuda" and n_tot <= 262_144
-        nb = self.use_pin
         if stage_on_gpu:
             obs_dtype = torch.bfloat16 if self.use_amp else torch.float32
             p_obs_s = p_obs.to(device=self.device, dtype=obs_dtype, non_blocking=nb)
             p_tok_s = p_tok.to(device=self.device, non_blocking=nb)
             p_mask_s = p_mask.to(device=self.device, non_blocking=nb)
+            p_priv_s = p_priv.to(device=self.device, dtype=obs_dtype, non_blocking=nb) if p_priv is not None else None
             p_z_hl_s = p_z_hl.to(device=self.device, non_blocking=nb)
             with torch.no_grad():
                 old_logits_list = []
                 for s in range(0, n_tot, old_chunk):
+                    sp_priv = p_priv_s[s : s + old_chunk] if p_priv_s is not None else None
                     with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.use_amp):
-                        o_old = self._net_ppg_fn(
+                        o_old = _bucket_pad_forward(
+                            self._net_ppg_fn,
                             p_obs_s[s : s + old_chunk],
                             p_tok_s[s : s + old_chunk],
                             p_mask_s[s : s + old_chunk],
+                            sp_priv,
+                            enable=self.use_bucket_pad,
                         )
                     old_logits_list.append(o_old["logits"].detach().float())
                 old_logits_s = torch.cat(old_logits_list, dim=0)
@@ -1044,11 +1266,24 @@ class RetaimTrainer:
                     for sub_s in range(0, mb_len, micro_bsz):
                         sb = b[sub_s : sub_s + micro_bsz]
                         weight = float(sb.numel()) / float(mb_len)
+                        bp = p_priv_s[sb] if p_priv_s is not None else None
                         with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.use_amp):
-                            out = self._net_ppg_fn(p_obs_s[sb], p_tok_s[sb], p_mask_s[sb])
+                            out = _bucket_pad_forward(
+                                self._net_ppg_fn,
+                                p_obs_s[sb],
+                                p_tok_s[sb],
+                                p_mask_s[sb],
+                                bp,
+                                enable=self.use_bucket_pad,
+                            )
                         v_pub_l = _hl_ce_loss(out["pub_hl_logits"], p_z_hl_s[sb]).mean()
+                        v_crit_l = (
+                            _hl_ce_loss(out["crit_hl_logits"], p_z_hl_s[sb]).mean()
+                            if bp is not None
+                            else 0.0
+                        )
                         kl_clone = _masked_kl(old_logits_s[sb], out["logits"], p_mask_s[sb]).mean()
-                        sub_loss = (v_pub_l + self.cfg.ppg_beta_clone * kl_clone) * weight
+                        sub_loss = (v_pub_l + v_crit_l + self.cfg.ppg_beta_clone * kl_clone) * weight
                         sub_loss.backward()
                         mb_loss_val += float(sub_loss.item())
                     torch.nn.utils.clip_grad_norm_(self.net.parameters(), self.cfg.max_grad_norm)
@@ -1060,11 +1295,19 @@ class RetaimTrainer:
         with torch.no_grad():
             old_logits = []
             for s in range(0, n_tot, old_chunk):
+                sp_priv = (
+                    p_priv[s : s + old_chunk].to(self.device, non_blocking=nb)
+                    if p_priv is not None
+                    else None
+                )
                 with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.use_amp):
-                    o_old = self._net_ppg_fn(
+                    o_old = _bucket_pad_forward(
+                        self._net_ppg_fn,
                         p_obs[s : s + old_chunk].to(self.device, non_blocking=nb),
                         p_tok[s : s + old_chunk].to(self.device, non_blocking=nb),
                         p_mask[s : s + old_chunk].to(self.device, non_blocking=nb),
+                        sp_priv,
+                        enable=self.use_bucket_pad,
                     )
                 old_logits.append(o_old["logits"].detach().to("cpu", dtype=torch.float32))
             old_logits_all = torch.cat(old_logits, dim=0)
@@ -1085,14 +1328,20 @@ class RetaimTrainer:
                     bo = p_obs[sb].to(self.device, non_blocking=nb)
                     bt = p_tok[sb].to(self.device, non_blocking=nb)
                     bm = p_mask[sb].to(self.device, non_blocking=nb)
+                    bp = p_priv[sb].to(self.device, non_blocking=nb) if p_priv is not None else None
                     bz = p_z_hl[sb].to(self.device, non_blocking=nb)
                     bol = old_logits_all[sb].to(self.device, non_blocking=nb)
 
                     with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.use_amp):
-                        out = self._net_ppg_fn(bo, bt, bm)
+                        out = _bucket_pad_forward(
+                            self._net_ppg_fn, bo, bt, bm, bp, enable=self.use_bucket_pad
+                        )
                     v_pub_l = _hl_ce_loss(out["pub_hl_logits"], bz).mean()
+                    v_crit_l = (
+                        _hl_ce_loss(out["crit_hl_logits"], bz).mean() if bp is not None else 0.0
+                    )
                     kl_clone = _masked_kl(bol, out["logits"], bm).mean()
-                    sub_loss = (v_pub_l + self.cfg.ppg_beta_clone * kl_clone) * weight
+                    sub_loss = (v_pub_l + v_crit_l + self.cfg.ppg_beta_clone * kl_clone) * weight
                     sub_loss.backward()
                     mb_loss_val += float(sub_loss.item())
                 torch.nn.utils.clip_grad_norm_(self.net.parameters(), self.cfg.max_grad_norm)
@@ -1210,15 +1459,19 @@ class RetaimTrainer:
         # Resalt RNG & env seed on resume so continued training draws fresh games immediately.
         resume_seed = (self.cfg.seed ^ (start_update * 0x9E37_79B9)) & 0xFFFF_FFFF_FFFF_FFFF
         torch.manual_seed(int(resume_seed & 0x7FFF_FFFF))
-        self.env = _native.PyPokeBatchEnv(
-            self.cfg.num_envs,
-            resume_seed,
-            self.cfg.max_turns,
-            self.cfg.gamma,
-            _shaping_scale_at(
-                start_update + 1, self.cfg.total_updates, self.cfg.shaping_scale_init, self.cfg.shaping_decay_frac
-            ),
+        resume_shaping = _shaping_scale_at(
+            start_update + 1, self.cfg.total_updates, self.cfg.shaping_scale_init, self.cfg.shaping_decay_frac
         )
+        if self._env_factory is not None:
+            self.env = self._env_factory(resume_seed, resume_shaping)
+        else:
+            self.env = _native.PyPokeBatchEnv(
+                self.cfg.num_envs,
+                resume_seed,
+                self.cfg.max_turns,
+                self.cfg.gamma,
+                resume_shaping,
+            )
         self.env.observe_into_ptrs(
             self._obs_cpu.data_ptr(),
             self._tok_cpu.data_ptr(),
@@ -1256,6 +1509,10 @@ class RetaimTrainer:
                     self.save_checkpoint(gen_root, update, ckpt_io)
                     last_saved_update = update
                 if cfg.eval_every > 0 and update % cfg.eval_every == 0:
+                    if self.turn_mode != "simultaneous":
+                        raise ValueError(
+                            f"Built-in evaluate_vs_baseline only supports 'simultaneous' poke-engine; got {self.turn_mode!r}"
+                        )
                     ev = evaluate_vs_baseline(
                         self.ema_net,
                         cfg.eval_baseline,

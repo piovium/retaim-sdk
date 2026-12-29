@@ -15,12 +15,14 @@ pub enum TurnMode {
 }
 
 /// Metadata returned from advancing a state by one step.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct StepInfo {
     /// True iff the transition consumed stochasticity (RNG roll, draw, crit, etc.).
     pub stochastic: bool,
     /// True iff the episode ended via truncation (e.g. turn limit) rather than natural outcome.
     pub truncated: bool,
+    /// Optional native per-seat step reward (additive with terminal value / PBRS shaping).
+    pub reward: [f32; 2],
 }
 
 /// Runtime tensor layout shared between encoders, rollout buffers, and neural models.

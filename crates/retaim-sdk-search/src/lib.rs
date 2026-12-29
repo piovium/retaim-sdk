@@ -20,6 +20,8 @@ pub struct SmMctsConfig {
     pub exp3_c: f32,
     pub max_depth: u16,
     pub max_auto_steps: usize,
+    /// Discount factor used at single-player (`num_players() == 1`) backups.
+    pub gamma: f32,
 }
 
 impl Default for SmMctsConfig {
@@ -30,6 +32,7 @@ impl Default for SmMctsConfig {
             exp3_c: 2.0,
             max_depth: 32,
             max_auto_steps: 32,
+            gamma: 1.0,
         }
     }
 }
@@ -185,16 +188,20 @@ fn auto_advance_forced<G: GameKernel>(
     state: &mut G::State,
     rng: &mut u64,
     max_auto_steps: usize,
+    gamma: f32,
     scratch: &mut [f32],
-) {
+) -> (f32, f32) {
     let n_players = game.num_players();
+    let is_sp = n_players == 1;
+    let mut rew_acc = 0.0f32;
+    let mut disc = 1.0f32;
     for _ in 0..max_auto_steps {
         if game.is_terminal(state) {
-            return;
+            return (rew_acc, disc);
         }
         let active = game.active_actors(state);
         if active == 0 {
-            return;
+            return (rew_acc, disc);
         }
         let mut chosen = [0usize; 2];
         let mut any_choice = false;
@@ -210,10 +217,15 @@ fn auto_advance_forced<G: GameKernel>(
             chosen[seat as usize] = scratch.iter().position(|&v| v > 0.5).unwrap_or(0);
         }
         if any_choice {
-            return;
+            return (rew_acc, disc);
         }
-        game.step_joint(state, chosen, rng);
+        let info = game.step_joint(state, chosen, rng);
+        if is_sp {
+            rew_acc += disc * info.reward[0];
+            disc *= gamma;
+        }
     }
+    (rew_acc, disc)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -225,6 +237,8 @@ struct PathStep {
     p1: f32,
     gamma0: f32,
     gamma1: f32,
+    step_rew: f32,
+    step_disc: f32,
 }
 
 /// One arena node maintaining independent edge statistics for seat 0 and seat 1.
@@ -287,7 +301,14 @@ impl SmNode {
                 let gamma_ix = 0.5 * eta;
                 gammas[seat] = gamma_ix;
 
-                let mut logits = vec![0.0f32; k];
+                let mut stack_logits = [0.0f32; 32];
+                let mut heap_logits: Vec<f32>;
+                let logits: &mut [f32] = if k <= stack_logits.len() {
+                    &mut stack_logits[..k]
+                } else {
+                    heap_logits = vec![0.0f32; k];
+                    &mut heap_logits[..]
+                };
                 let mut max_l = f32::NEG_INFINITY;
                 for i in 0..k {
                     let l = self.priors[seat][i].max(1e-6).ln() - eta * self.cum_loss[seat][i];
@@ -297,7 +318,7 @@ impl SmNode {
                     }
                 }
                 let mut sum_e = 0.0f32;
-                for l in &mut logits {
+                for l in logits.iter_mut() {
                     let e = (*l - max_l).exp();
                     *l = e;
                     sum_e += e;
@@ -307,7 +328,7 @@ impl SmNode {
                 } else {
                     1.0 / kf
                 };
-                for p in &mut logits {
+                for p in logits.iter_mut() {
                     *p = if sum_e > 0.0 && sum_e.is_finite() {
                         *p * inv
                     } else {
@@ -404,10 +425,12 @@ impl<S: Clone> SmWorldSearch<S> {
     }
 
     fn backup(&mut self, v0: f32) {
-        let w = [v0, -v0];
+        let mut acc0 = v0;
         let loss0 = (0.5 * (1.0 - v0)).clamp(0.0, 1.0);
         let loss1 = (0.5 * (1.0 + v0)).clamp(0.0, 1.0);
-        for step in self.pending_path.drain(..) {
+        for step in self.pending_path.drain(..).rev() {
+            acc0 = step.step_rew + step.step_disc * acc0;
+            let w = [acc0, -acc0];
             let n = &mut self.nodes[step.node_idx];
             n.visits = n.visits.saturating_add(1);
             let w_lin = n.visits as f64;
@@ -447,6 +470,7 @@ impl<S: Clone> SmWorldSearch<S> {
             return SimStep::NeedsEval;
         }
 
+        let is_sp = game.num_players() == 1;
         let mut cur = self.root_state.clone();
         let mut node_idx = 0usize;
         for depth in 0..cfg.max_depth {
@@ -454,6 +478,21 @@ impl<S: Clone> SmWorldSearch<S> {
                 self.nodes[node_idx].select_joint_local(cfg, &mut self.rng);
             let a0 = self.nodes[node_idx].legal_actions[0][i0];
             let a1 = self.nodes[node_idx].legal_actions[1][i1];
+
+            let info = game.step_joint(&mut cur, [a0, a1], &mut self.rng);
+            let (auto_rew, auto_disc) = auto_advance_forced(
+                game,
+                &mut cur,
+                &mut self.rng,
+                cfg.max_auto_steps,
+                cfg.gamma,
+                &mut self.scratch_mask,
+            );
+            let (step_rew, step_disc) = if is_sp {
+                (info.reward[0] + cfg.gamma * auto_rew, cfg.gamma * auto_disc)
+            } else {
+                (0.0, 1.0)
+            };
             self.pending_path.push(PathStep {
                 node_idx,
                 i0,
@@ -462,16 +501,9 @@ impl<S: Clone> SmWorldSearch<S> {
                 p1,
                 gamma0,
                 gamma1,
+                step_rew,
+                step_disc,
             });
-
-            game.step_joint(&mut cur, [a0, a1], &mut self.rng);
-            auto_advance_forced(
-                game,
-                &mut cur,
-                &mut self.rng,
-                cfg.max_auto_steps,
-                &mut self.scratch_mask,
-            );
 
             if game.is_terminal(&cur) {
                 let v0 = game.terminal_value(&cur, 0);
@@ -930,6 +962,7 @@ mod tests {
                 StepInfo {
                     stochastic: true,
                     truncated: false,
+                    reward: [0.0; 2],
                 }
             } else {
                 s.done = true;
@@ -1156,5 +1189,91 @@ mod tests {
         );
         assert_eq!(a_sp, 1, "single-player p={p_sp:?}");
         assert!(v_sp > 0.3, "v_sp={v_sp}");
+    }
+
+    #[test]
+    fn stack_logits_and_heap_logits_and_sp_discounted_reward_backup() {
+        // Test k > 32 fallback in select_joint_local (uniform priors -> valid probabilities).
+        let big_l: Vec<usize> = (0..40).collect();
+        let big_p: Vec<f32> = vec![1.0 / 40.0; 40];
+        let node = SmNode::new(big_l.clone(), big_p.clone(), big_l, big_p, 0.0);
+        let mut r = 99u64;
+        let (i0, i1, p0, p1, g0, g1) = node.select_joint_local(&SmMctsConfig::default(), &mut r);
+        assert!(i0 < 40 && i1 < 40);
+        assert!((p0 - 1.0 / 40.0).abs() < 1e-4 && (p1 - 1.0 / 40.0).abs() < 1e-4);
+        assert!(g0 > 0.0 && g1 > 0.0);
+
+        // Single-player dense step reward + gamma discount picks higher-discounted trajectory.
+        struct DenseSpGame;
+        impl GameKernel for DenseSpGame {
+            type State = MatrixState;
+            fn num_players(&self) -> u8 {
+                1
+            }
+            fn turn_mode(&self) -> TurnMode {
+                TurnMode::SinglePlayer
+            }
+            fn action_space_size(&self) -> usize {
+                2
+            }
+            fn active_actors(&self, s: &Self::State) -> u8 {
+                if s.done { 0 } else { 0b01 }
+            }
+            fn is_terminal(&self, s: &Self::State) -> bool {
+                s.done
+            }
+            fn terminal_value(&self, _s: &Self::State, _p: u8) -> f32 {
+                0.0
+            }
+            fn legal_mask_into(&self, _s: &Self::State, _p: u8, out: &mut [f32]) -> usize {
+                out.fill(1.0);
+                2
+            }
+            fn step_joint(&self, s: &mut Self::State, a: [usize; 2], _rng: &mut u64) -> StepInfo {
+                if s.stage == 0 {
+                    s.stage = 1;
+                    s.branch = a[0] as u8;
+                    StepInfo {
+                        reward: [if a[0] == 0 { 0.8 } else { 0.0 }, 0.0],
+                        ..Default::default()
+                    }
+                } else {
+                    s.done = true;
+                    // Action 0 yields 0.8 + 0.5*0.0 = 0.8; Action 1 yields 0.0 + 0.5*1.0 = 0.5.
+                    StepInfo {
+                        reward: [if s.branch == 1 { 1.0 } else { 0.0 }, 0.0],
+                        ..Default::default()
+                    }
+                }
+            }
+        }
+        let cfg = SmMctsConfig {
+            gamma: 0.5,
+            ..Default::default()
+        };
+        let st = MatrixState {
+            done: false,
+            winner_v0: 0.0,
+            stage: 0,
+            branch: 0,
+        };
+        let mut r2 = 123u64;
+        let (best, probs, v) = SmSoIsmcts::search(
+            &DenseSpGame,
+            &IdentityDet,
+            &UniformEval(2),
+            &st,
+            0,
+            None,
+            1,
+            160,
+            &cfg,
+            &mut r2,
+        );
+        assert_eq!(
+            best, 0,
+            "discounted reward should prefer immediate 0.8: {probs:?} v={v}"
+        );
+        assert!(v > 0.55, "expected discounted value > 0.55, got {v}");
     }
 }

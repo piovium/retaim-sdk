@@ -24,6 +24,7 @@ from .spot_ops import (
     write_json_atomic,
 )
 from .targets import (
+    compute_alternating_gae_z_targets,
     compute_simultaneous_gae_z_targets,
     compute_simultaneous_gae_z_targets_py,
     hl_gauss_targets,
@@ -49,6 +50,7 @@ __all__ = [
     "build_sliced_muon_param_groups",
     "build_sliced_soap_param_groups",
     "classify_param_for_muon",
+    "compute_alternating_gae_z_targets",
     "compute_simultaneous_gae_z_targets",
     "compute_simultaneous_gae_z_targets_py",
     "evaluate_raw_nn_vs_baseline",
